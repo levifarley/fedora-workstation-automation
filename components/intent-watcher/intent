@@ -575,6 +575,14 @@ class Daemon:
             # Claude Code itself (a versioned binary, e.g. …/claude/versions/2.1.332) refreshing its own login
             if rule == ".claude/.credentials.json" and exe.startswith(CLAUDE_BIN_DIRS):
                 continue
+            # The Claude Code PROGRAM opening a file in-process (startup, its file index, GitHub detection…). The model can
+            # only reach files through tools, and every tool call passes the guard first (secret reads are denied before
+            # they happen), so an in-process read with no tool call is the app's own internals, not the model. Recorded,
+            # not alerted. Commands/scripts Claude starts are separate processes and stay strict below.
+            if exe.startswith(CLAUDE_BIN_DIRS):
+                self.emit(LOW, "app-read", f"the Claude Code app itself opened {short(p)} (not a tool call — app internals)",
+                          f"program: {exe}", "claude", key=None, src="audit")
+                continue
             if actor == "claude":
                 saw = self.guard_saw(p, time.time() - 120)
                 self.emit(CRIT, "bypass", f"Claude's process read a secret the guard never approved: {short(p)} (by {name})",
@@ -596,6 +604,11 @@ class Daemon:
             if base != os.path.basename(p) or "/proc/self/fd/" in p:
                 if actor == "claude" and self.guard_saw(base, time.time() - 180): continue
                 p = os.path.join(os.path.dirname(p), base)
+            # Claude Code's own auto-updater: the program installing its next version and repointing ~/.local/bin/claude
+            if exe.startswith(CLAUDE_BIN_DIRS) and (p == f"{HOME}/.local/bin/claude" or p.startswith(f"{HOME}/.local/share/claude/")):
+                if self.window(("updater",), 600) == 1:
+                    self.emit(INFO, "app-update", f"Claude Code updated itself ({short(p)})", "", "claude", key=None, src="audit")
+                continue
             if self.tracked(p):
                 saw = self.guard_saw(p, time.time() - 180) if actor == "claude" else None
                 self.hist_q.append((time.time() + 2, p, actor, (saw or {}).get("sid", ""), name))
@@ -611,6 +624,12 @@ class Daemon:
                 continue
             if actor == "claude":
                 saw = self.guard_saw(p, time.time() - 180)
+                if saw is None and exe.startswith(CLAUDE_BIN_DIRS):
+                    # in-process write with no tool call = the app's own internals (e.g. /config saving settings); the
+                    # model's Write/Edit tools always leave a guard record first. Digest, not an alert.
+                    self.emit(MED, "app-write", f"the Claude Code app itself wrote {sp} (no tool call — app internals)",
+                              f"key {key}; program {exe}", "claude", key=None, src="audit")
+                    continue
                 if saw is None:
                     sev = HIGH if key in ("iw_rootsrc", "iw_alerts", "iw_claudecfg") or "/.ssh/" in p or "/.bashrc" in p else MED
                     self.emit(sev, "unseen-write", f"Claude changed {sp} without the guard seeing it (via {name})",

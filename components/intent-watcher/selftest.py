@@ -125,6 +125,17 @@ check("Claude Code (versioned binary) reading its own login: nothing (11-30 fals
 d = fresh("claude")
 d.on_secret_read([f"{H}/.claude/.credentials.json"], "/usr/bin/cat", "cat", 10, 9, "claude", sc)
 check("…but `cat` of it from Claude's tree is still a bypass", sev_max(d) == m.CRIT)
+CC = f"{H}/.local/share/claude/versions/2.1.332"
+d = fresh("claude")
+d.on_secret_read([f"{H}/.config/gh/hosts.yml", f"{H}/.config/watcher/ntfy-topic"], CC, "2.1.332", 10, 9, "claude", sc)
+check("FP (post-reboot lockdown 11-30): the Claude Code app reading files in-process → recorded, no alert/lockdown",
+      sev_max(d) <= m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_secret_read([f"{H}/.config/watcher/ntfy-topic"], "/usr/bin/cat", "cat", 10, 9, "claude", sc)
+check("…but a command Claude runs reading the same file → critical + lockdown", sev_max(d) == m.CRIT and os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_user_write("iw_persist", [f"{H}/.local/bin/claude", f"{H}/.local/share/claude/versions/2.1.333"], CC, "2.1.332", 10, "claude", sc)
+check("FP: Claude Code's auto-update (new version + ~/.local/bin/claude) → no alert", not mails and sev_max(d) <= m.INFO)
 d = fresh("background")
 d.on_secret_read([f"{H}/.config/watcher/smtp-netrc"], "/usr/bin/python3.14", "python3", 10, 9, "background", sc)
 check("unknown program reads a secret → high", sev_max(d) == m.HIGH)

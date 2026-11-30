@@ -290,6 +290,15 @@ saves, a selftest's throwaway signing key, a bytecode cache, and a race where a 
 can be traced. Two of those also locked the agent out by mistake. Each became a regression test before the fix
 shipped, and the same day ended with zero open alerts.
 
+The last lesson came after a reboot. As soon as Claude Code started, the watcher locked the agent out: the Claude
+Code *app* had opened my GitHub login and the alert-mail login at startup, and updated itself. The fix came from a
+distinction I hadn't drawn. **The model can only touch files through tools, and every tool call passes the guard
+first.** So a read by the app's own process *with no tool call* is the app's internals, not the agent's choice: it's
+recorded, not alerted. Commands and scripts the agent starts are separate processes and stay strict; a `cat` of the
+same file still means lockdown. It also showed the real limit of a same-user setup: nothing could have *stopped*
+the app reading those files. That's the case for the next step, a dedicated `claude` Unix user, where the OS makes them
+unreadable.
+
 ### Limits, stated plainly
 
 The guard is a **policy layer that reads intentions**, not a sandbox, and the watcher **detects and reacts**, it
@@ -309,9 +318,11 @@ and make a determined bypass loud. They do **not** contain an adversary that ful
   test (`no-root-equivalent-access`) now fails if my user is ever back in `docker`/`disk`/`libvirt`/… or root
   Docker is running. Side benefit: rootful Docker publishes ports by inserting its own firewall rules, bypassing
   firewalld; rootless ports go through the host firewall like any other program's.
-- **Next step:** OS-level containment for the agent: Claude Code's sandbox mode (bubblewrap: filesystem and
-  network allow-lists enforced by the kernel) or a dedicated Unix user with no access to secrets at all. Then the
-  guard becomes a second line of defence instead of the main one.
+- **Next step (designed, not built):** run the agent as its own `claude` Unix user. My secrets become unreadable by
+  the OS, the kernel stamps the agent's uid on every audit record (exact attribution instead of process-tree
+  heuristics), and shared folders are opened to it explicitly with group ACLs. It will be built and rehearsed in the VM
+  before it touches the laptop. Per coding project, Claude Code's sandbox mode adds more (bubblewrap: filesystem and
+  network allow-lists enforced by the kernel). Then the guard becomes a second line of defence instead of the main one.
 
 ### Interview cheat-sheet
 

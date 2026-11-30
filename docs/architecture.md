@@ -224,6 +224,7 @@ sequenceDiagram
 - [x] **Encrypted reinstall** (2026-11-27) using `system-restore`: LUKS on, everything restored
 - [ ] **deadman:** re-pair the phone after the reinstall, then test the chain (wipe is now a real crypto-erase)
 - [x] **Guard hardening** (2026-11-30): guard v2 (shell parsing + file resolution + script inspection) and the root intent watcher (kernel audit, attribution, alert policy, lockdown)
+- [ ] **Dedicated `claude` Unix user** (designed 2026-11-30: `~/Documents/claude-user-design.md`): OS-enforced secrets, exact uid attribution, ACL'd shared folders; build + rehearse in the VM first
 - [ ] **Sandbox mode** for Claude Code per coding project (OS-level limits on top of the guard)
 - [x] **Weekly installer smoke test** (2026-11-30) + **rehearsal freshness** in `watcher check` (root-run files changed since the last passing full rehearsal; `rehearsal report` records a pass)
 - [ ] **watcher/install.sh**: the polkit step's `grep … | xargs` aborts under `pipefail` when no snapper drop-ins exist (found by the smoke test; harmless in the real restore order — fix after a rehearsal)
