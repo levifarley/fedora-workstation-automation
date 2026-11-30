@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly installer smoke test (Sunday afternoon, after backup-verify, tests and the weekly report)
+
+[Timer]
+OnCalendar=Sun 14:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

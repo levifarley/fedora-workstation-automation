@@ -15,7 +15,8 @@ is a watched job. Optional keys:
 Add OnFailure=watcher-notify@%n.service to get a desktop notification when it fails.
 
 usage:
-  watcher                    dashboard of every watched job
+  watcher                    interactive app in a terminal (plain dashboard otherwise; also: watcher status)
+  watcher brief              the app's dashboard printed once, sized to the screen (phone login)
   watcher check              health check (failed/stale/disabled jobs, failed tests, failed units, reboot pending); exit 1 if problems
   watcher test [--full] [group...]   end-to-end tests: does everything actually WORK (list | report for more)
   watcher fix [--dry-run]    repair what's broken (user-level fixes now; root fixes → sudo script you approve), then test + check
@@ -329,6 +330,19 @@ def problems(jobs, quiet=False):
     for f in glob.glob(f"{HOME}/.local/bin/*"):
         if os.path.islink(f) and not os.path.exists(f):
             p.append(("warn", "scripts", f"broken link {f}"))
+    # is the reinstall still proven? root-run sources changed since the last full rehearsal that passed (info, never an alert)
+    try:
+        lp = open(f"{HOME}/.local/state/rehearsal/last-full-pass").read().split()
+        since, when = float(lp[0]), " ".join(lp[1:3])
+        rows = iw_query("""select count(distinct path) from versions where ts>? and how not in ('first seen','baseline at install')
+                           and (path like '%/.config/%/install.sh' or path like '%/.config/%.sh' or path like '%/.config/watcher/tests.py' or path like '%/.config/%/system/%' or path like '%/system-restore'
+                                or path like '%/bootstrap.sh' or path like '%/.config/claude-guard/%' or path like '%/.config/intent-watcher/%'
+                                or path like '%/.config/backup/env' or path like '%/.config/backup/excludes')""", (since,))
+        n = rows[0][0] if rows else 0
+        if n: p.append(("info", "reinstall", f"{n} root-run file(s) changed since the last passing full rehearsal ({when}) — "
+                                             "rehearse before your next reinstall (rehearsal prepare → start → secrets → run → report)"))
+    except (OSError, ValueError, IndexError):
+        p.append(("info", "reinstall", "no full rehearsal recorded — `rehearsal report` records one when it passes"))
     return [x for x in p if not (quiet and x[0] == "info")]
 
 
@@ -647,6 +661,8 @@ def guard_notice(title, level="warning"):
 
 def cmd_guard(args):
     sub = args[0] if args else "status"
+    if os.path.exists("/usr/local/bin/guard"):      # the Claude guard's own console owns status/pause/resume now
+        os.execvp("/usr/local/bin/guard", ["guard", sub] + args[1:])
     installed = os.path.exists("/etc/claude-code/managed-settings.json")
     try: pu = int(open(GUARD_PAUSE).read().strip())
     except (OSError, ValueError): pu = None
@@ -776,11 +792,255 @@ def cmd_commands(args):
     print(c(DIM, "\nFull usage of one:  watcher commands <name>"))
 
 
+# ================================================================ interactive app (bare `watcher` in a terminal)
+# Built on top of the commands above (nothing underneath changes); shared look from ~/.local/lib/levi/tui.py.
+# The hub for everything: jobs, the Claude guard (guard console), alerts, file history, tests, and every tool.
+sys.path.insert(0, f"{HOME}/.local/lib/levi")
+sys.dont_write_bytecode = True          # no __pycache__ in a watched folder
+try:
+    import tui, apps
+except ImportError:
+    tui = apps = None
+
+IW_DB = "/var/lib/intent-watcher/events.db"
+LOCKDOWN_F = "/etc/claude-code/lockdown"
+
+
+def iw_query(sql, args=()):
+    try:
+        import sqlite3
+        c_ = sqlite3.connect(f"file:{IW_DB}?mode=ro", uri=True, timeout=3)
+        return c_.execute(sql, args).fetchall()
+    except Exception:
+        return None
+
+
+def guard_chip():
+    if not os.path.exists("/etc/claude-code/managed-settings.json"): return tui.chip("guard NOT installed", "bad")
+    if os.path.exists(LOCKDOWN_F): return tui.chip("LOCKDOWN: Claude read-only", "bad")
+    try:
+        u = int(open(GUARD_PAUSE).read().strip())
+        if u > time.time(): return tui.chip(f"guard paused → {time.strftime('%H:%M', time.localtime(u))}", "warn")
+    except (OSError, ValueError):
+        pass
+    return tui.chip("guard on", "ok")
+
+
+def claude_running():
+    n = 0
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                if os.readlink(f"/proc/{p}/exe").startswith(f"{HOME}/.local/share/claude/versions/"): n += 1
+            except OSError:
+                pass
+    return n
+
+
+_rows_cache = {"t": 0, "rows": None, "probs": None}
+
+
+def job_rows(jobs, max_age=20):
+    """(icon, name, last text, next text, state) per job — cached briefly so the app stays snappy."""
+    if _rows_cache["rows"] is not None and time.time() - _rows_cache["t"] < max_age:
+        return _rows_cache["rows"], _rows_cache["probs"]
+    rows = []
+    for j in ordered(jobs):
+        tu, sched, nxt, active, enabled = trigger(j)
+        r = runs(j, 1); last = r[0] if r else None
+        if j["name"] != "nightly" and (j.get("schedule") or "").startswith("nightly"):
+            nxt = trigger(find(jobs, "nightly"))[2] if any(x["name"] == "nightly" for x in jobs) else None
+        if last and last["result"] == "done" and was_skip(j, last["end"]): icon = c(YEL, "⏭")
+        elif last and last["result"] == "running": icon = c(CYN, "⟳")
+        elif last and last["result"] == "done": icon = c(GRN, "✔")
+        elif last: icon = c(RED, "✘")
+        else: icon = c(DIM, "·")
+        if (tu and not (active and enabled)) or pause_of(j)[0]: icon = c(YEL, "⏸")
+        st = summarize_state(state_line(j)) or ""
+        rows.append((icon, j, (ago(last["end"] or last["start"]) if last else "never"), (ago(nxt) if nxt else sched), st))
+    _rows_cache.update(t=time.time(), rows=rows, probs=problems(jobs, quiet=True))
+    return rows, _rows_cache["probs"]
+
+
+def dashboard(jobs, interactive=True):
+    """The watcher dashboard: chips, what needs attention, jobs, the Claude guard's last hour. Drawn by the app (with keys
+    under it) and by `watcher brief` (once, no keys — the phone's login screen). Adapts to narrow screens (Pixel ≈ 45 cols)."""
+    T = tui
+    narrow = T.width() < 62
+    rows, probs = job_rows(jobs)
+    T.header(f"watcher — {os.uname().nodename}" if not narrow else "watcher", time.strftime("%a %d %b %H:%M" if not narrow else "%a %H:%M"))
+    fails = [p for p in probs if p[0] == "fail"]; warns = [p for p in probs if p[0] == "warn"]
+    alerts = iw_query("select count(*) from events where sev>=3 and acked=0")
+    alerts = alerts[0][0] if alerts else None
+    ncl = claude_running()
+    rb = f"{HOME}/.local/state/update/reboot-needed"
+    bk = next((r for r in rows if r[1]["name"] == "backup"), None)
+    try:
+        dm = json.load(open("/var/lib/deadman/status.json"))
+        away = str(dm.get("away", "")).startswith("AWAY")
+        dmc = T.chip("deadman armed" + (" · AWAY" if away else ""), "bad" if away else ("ok" if dm.get("armed") else "warn"))
+    except (OSError, ValueError):
+        dmc = T.chip("deadman ?", "off")
+    T.chips([T.chip(f"{len(rows)} jobs" + (f", {len(fails)} failing" if fails else "") + (f", {len(warns)} warn" if warns else ""),
+                    "bad" if fails else "warn" if warns else "ok"),
+             guard_chip(),
+             T.chip("alerts ?" if alerts is None else f"{alerts} alert{'s' * (alerts != 1)}", "off" if alerts is None else "bad" if alerts else "ok"),
+             T.chip(f"Claude ×{ncl}" if ncl else "Claude off", "claude" if ncl else "off"),
+             T.chip(f"backup {bk[2]}" if bk else "backup ?", "ok" if bk and "✔" in bk[0] else "warn"),
+             T.chip("reboot needed", "warn") if os.path.exists(rb) else T.chip("no reboot needed", "off"),
+             dmc])
+    attn = [(s, w, m.splitlines()[0]) for s, w, m in probs]
+    if os.path.exists(LOCKDOWN_F): attn.insert(0, ("fail", "claude-guard", "LOCKDOWN — " + open(LOCKDOWN_F).read().strip()[:90]))
+    if alerts: attn.insert(0, ("fail", "alerts", f"{alerts} open — " + ("press [a]" if interactive else "guard alerts")))
+    if attn:
+        print(T.col(T.BOLD, "\nNeeds attention"))
+        for s, w, m in attn[:6]:
+            print("  " + {"fail": T.col(T.BAD, "✘"), "warn": T.col(T.WARN, "▲")}.get(s, "·") + " " + T.clip(f"{w}: {m}", T.width() - 6))
+    print(T.col(T.BOLD, "\nJobs") + T.col(T.DIM, "   last" if narrow else "   last · next"))
+    nw = max((len(r[1]["name"]) for r in rows), default=8)
+    for icon, j, last, nxt, st in rows:
+        if narrow: print(f"  {icon} {j['name'].ljust(nw)} {last}")
+        else: print(T.clip(f"  {icon} {j['name'].ljust(nw)}  {last:<14} {T.col(T.DIM, nxt)}", T.width() + 12))
+    hr = iw_query("select count(*), sum(act='ask'), sum(act='deny') from tools where ts>?", (time.time() - 3600,))
+    if hr:
+        n, asks, denies = hr[0]
+        if narrow:
+            print(T.col(T.BOLD, "\nGuard — last hour") + f"\n  {ncl} Claude · {n or 0} actions · {asks or 0} asked · {denies or 0} blocked")
+        else:
+            print(T.col(T.BOLD, "\nClaude guard — last hour") + f"   {ncl} Claude running · {n or 0} actions, {asks or 0} asked you, {denies or 0} blocked")
+        sevc = {1: T.INFO, 2: T.WARN, 3: T.BAD, 4: T.BAD}
+        actc = {"claude": T.CLAUDE, "you": T.OK, "background": T.WARN}
+        evs = iw_query("select id, ts, sev, actor, title from events where ts>? and sev>=1 and kind not in ('claude-write') "
+                       "order by id desc limit ?", (time.time() - 3600, 5 if narrow else 8)) or []
+        for eid, ts, sev, actor, title in evs:
+            sv = ['info', 'low', 'med', 'high', 'CRIT'][sev]
+            if narrow:
+                print(T.clip(f"  {T.col(T.DIM, time.strftime('%H:%M', time.localtime(ts)))} {T.col(sevc.get(sev, T.DIM), sv.ljust(4))} "
+                             f"{T.col(actc.get(actor, T.DIM), (actor or '-')[:6])} {title}", T.width() + 30))
+            else:
+                print(T.clip(f"  {T.col(T.DIM, time.strftime('%H:%M', time.localtime(ts)))} "
+                             f"{T.col(sevc.get(sev, T.DIM), sv.ljust(6))} "
+                             f"{T.col(actc.get(actor, T.DIM), (actor or '-').ljust(10))} {title}", T.width() + 30))
+        if not evs: print(T.col(T.DIM, "  nothing notable"))
+
+
+def cmd_brief(jobs):
+    """`watcher brief`: the dashboard once, no keys, sized to this terminal (used by the phone's login screen)."""
+    if not tui: return cmd_dashboard(jobs)
+    dashboard(jobs, interactive=False)
+    print(tui.col(tui.DIM, "\nwatcher · guard · claude · backup ui · deadman"))
+
+
+def app(jobs):
+    T = tui
+    me = os.path.realpath(sys.argv[0])
+    pause = lambda: T.getkey("press a key… ")
+
+    @T.screen
+    def home(app_):
+        dashboard(jobs)
+        return home_keys()
+
+    def home_keys():
+        print()
+        T.keybar([("G", "Guard"), ("j", "jobs"), ("a", "alerts"), ("h", "file history"), ("V", "verify"), ("t", "tests"), ("f", "fix"),
+                  ("b", "backup"), ("s", "snapshots"), ("u", "update"), ("d", "deadman"), ("r", "remote"),
+                  ("w", "weekly report"), ("C", "commands"), (".", "refresh"), ("q", "quit")])
+        return {
+            "j": jobs_screen, "G": lambda a_: T.run(["guard"], wait=False),
+            "V": lambda a_: (cmd_run(jobs, ["verify"]), _rows_cache.update(t=0), pause())
+                 if T.confirm("run verify now (safe auto-fixes → tests → health check)") else None,
+            "a": alerts_screen, "h": lambda a_: T.run(["guard", "changes", "7d"]),
+            "t": tests_screen, "f": lambda a_: T.run([me, "fix"]) if T.confirm("run the fixer (safe auto-fixes, then tests)") else None,
+            # the other tools' own interactive views (shared with `backup ui`, bare `snapshots`, … — ~/.local/lib/levi/apps.py)
+            "b": lambda a_: apps.APPS["backup"](), "s": lambda a_: apps.APPS["snapshots"](), "u": lambda a_: apps.APPS["update"](),
+            "d": lambda a_: apps.APPS["deadman"](), "r": lambda a_: apps.APPS["remote"](),
+            "w": lambda a_: (T.show(cmd_report, jobs, []), pause()),
+            "C": lambda a_: (T.show(cmd_commands, []), pause()),
+            ".": lambda a_: _rows_cache.update(t=0),
+        }
+
+    @T.screen
+    def jobs_screen(app_):
+        rows, _ = job_rows(jobs)
+        T.header("Jobs", "pick one")
+        r = T.pick(rows, fmt=lambda r: f"{r[0]} {r[1]['name']:<18} last {r[2]:<12} next {r[3]}  " + T.col(T.DIM, (r[4] or '')[:40]))
+        if not r: app_.stack.pop(); return
+        app_.stack.append(job_screen(r[1]))          # q on the job screen comes back to this list
+
+    def job_screen(j):
+        @T.screen
+        def scr(app_):
+            T.header(f"job: {j['name']}", f"{j['scope']} · {j['unit']}")
+            print(T.col(T.DIM, j.get("desc") or ""))
+            tu, sched, nxt, active, enabled = trigger(j)
+            pz, pu, pn, _ = pause_of(j)
+            print(f"schedule: {sched}" + (f" · next {ago(nxt)}" if nxt else "") + (T.col(T.WARN, f" · PAUSED {until_text(pu)}") if pz else "")
+                  + (T.col(T.WARN, " · trigger OFF") if tu and not (active and enabled) else ""))
+            st = state_line(j)
+            if st: print(f"latest: {summarize_state(st)}")
+            for d in state_details(j): print(T.col(T.DIM, f"   - {d}"))
+            print(T.col(T.BOLD, "\nRecent runs"))
+            for r in runs(j, 6):
+                res = {"done": T.col(T.OK, "ok"), "running": T.col(T.INFO, "running")}.get(r["result"], T.col(T.BAD, r["result"]))
+                took = dur(r["end"] - r["start"]) if r.get("start") and r.get("end") else ""
+                print(f"  {ago(r['end'] or r['start'])}  {res}  {T.col(T.DIM, took)}")
+            print()
+            T.keybar([("l", "logs"), ("r", "run now"), ("p", "resume" if pz else "pause"), ("e", "disable trigger" if (active and enabled) else "enable trigger"),
+                      ("i", "unit + scripts"), ("q", "back")])
+            def logs(a_):
+                T.page(sh(jctl(j["scope"]) + ["-u", j["unit"], "-o", "short-iso", "-n", "300", "--no-pager"]))
+                pause()
+            def runnow(a_):
+                if T.confirm(f"start {j['name']} now"):
+                    cmd_run(jobs, [j["name"]]); _rows_cache.update(t=0); pause()
+            def pz_(a_):
+                if pz: cmd_resume(jobs, [j["name"]])
+                else:
+                    d = T.ask("pause for (30m / 2h / 1d / until 08:00; Enter = until resumed) › ").split()
+                    cmd_pause(jobs, [j["name"], *d])
+                _rows_cache.update(t=0); pause()
+            def toggle(a_):
+                on = not (active and enabled)
+                if T.confirm(("enable" if on else "disable") + f" {j['name']}'s trigger"):
+                    cmd_toggle(jobs, [j["name"]], on); _rows_cache.update(t=0); pause()
+            return {"l": logs, "r": runnow, "p": pz_, "e": toggle, "i": lambda a_: (T.show(cmd_info, jobs, [j["name"]]), pause())}
+        return scr
+
+    @T.screen
+    def alerts_screen(app_):
+        T.header("Alerts", "from the Claude guard's watcher")
+        rows = iw_query("select id, datetime(ts,'unixepoch','localtime'), sev, actor, title from events where sev>=3 and acked=0 order by id desc limit 30")
+        if rows is None:
+            print(T.col(T.WARN, "the intent watcher isn't installed or readable")); pause(); app_.stack.pop(); return
+        if not rows:
+            print(T.col(T.OK, "No open alerts.")); pause(); app_.stack.pop(); return
+        r = T.pick(rows, fmt=lambda r: f"#{r[0]} {r[1][5:16]} {['', '', '', 'HIGH', 'CRIT'][r[2]]:<4} {r[3]:<10} {r[4]}")
+        if not r: app_.stack.pop(); return
+        T.run(["guard", "explain", str(r[0])], wait=False)
+        print(); T.keybar([("k", "acknowledge (sudo)"), ("q", "back")])
+        if T.getkey() == "k": T.run(["guard", "ack", str(r[0])])
+
+    @T.screen
+    def tests_screen(app_):
+        T.header("Tests", "end-to-end: does everything actually work")
+        T.keybar([("t", "quick suite"), ("f", "full suite (restores from Drive, minutes)"), ("s", "security only"),
+                  ("r", "last report"), ("l", "list tests"), ("q", "back")])
+        tp = ["python3", "-I", f"{HOME}/.config/watcher/tests.py"]
+        return {"t": lambda a_: T.run(tp), "f": lambda a_: T.run(tp + ["--full"]) if T.confirm("full suite") else None,
+                "s": lambda a_: T.run(tp + ["security"]), "r": lambda a_: T.run(tp + ["report"]), "l": lambda a_: T.run(tp + ["list"])}
+
+    T.App(home).go()
+
+
 def main():
     a = sys.argv[1:]
     jobs = discover()
+    if not a and tui and tui.INTERACTIVE:
+        return app(jobs)
     cmd = a[0] if a else "status"
     if cmd in ("status", "list", "ls"): cmd_dashboard(jobs)
+    elif cmd == "brief": cmd_brief(jobs)
     elif cmd == "check": sys.exit(cmd_check(jobs))
     elif cmd == "logs" and len(a) > 1: cmd_logs(jobs, a[1:])
     elif cmd == "run" and len(a) > 1: sys.exit(cmd_run(jobs, a[1:]))

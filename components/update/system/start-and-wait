@@ -1,0 +1,24 @@
+#!/bin/bash
+# /usr/local/bin/start-and-wait <unit>: start a oneshot unit and wait for its REAL result.
+# Why (2026-11-29): `systemctl start` waits on one D-Bus connection. When the nightly update upgrades systemd itself,
+# systemd re-executes, the connection drops ("Connection reset by peer"), and `systemctl start` exits 1 while the
+# update keeps running fine. The chain then reported failure and ran the verify step mid-update.
+# This polls the unit's state instead, so a systemd re-exec in the middle can't fake a failure.
+# Exit 0 only if the unit finished with Result=success. Installed by ~/.config/update/install.sh.
+set -uo pipefail
+unit="${1:?usage: start-and-wait <unit>}"
+started=$(date +%s)
+systemctl start --no-block "$unit" || { sleep 5; systemctl start --no-block "$unit" || exit 1; }
+sleep 3
+while :; do
+    # ActiveEnterTimestamp/InvocationID could be used too; ActiveState is enough for oneshot units.
+    state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null)
+    case "$state" in
+        activating|active|reloading|deactivating) sleep 10 ;;
+        inactive|failed) break ;;
+        *) sleep 5 ;;                      # empty = systemd is re-executing right now: ask again
+    esac
+done
+result=$(systemctl show -p Result --value "$unit" 2>/dev/null)
+echo "$unit finished: ${result:-unknown} after $(( $(date +%s) - started ))s"
+[ "$result" = success ]

@@ -3,6 +3,12 @@
 History and lessons moved out of RESTORE.md so the guide is only steps. Full story of 2026-11-27:
 `~/Desktop/2026-11-27-backup-restore-postmortem.md`.
 
+## 2026-11-29
+- Nightly chain reported FAILED although backup and update both succeeded: the update upgraded systemd, systemd
+  re-executed, and `systemctl start system-update` lost its D-Bus connection ("Connection reset by peer") and exited 1.
+  The verify step then ran mid-update (so "dnf transaction has no post snapshot" failed too). Fix: the chain uses
+  `/usr/local/bin/start-and-wait <unit>`, which polls the unit's real result and survives a systemd re-exec.
+
 ## 2026-11-27 (post-mortem fixes, after reinstall #2)
 - **`bootstrap.sh`** replaces the Bootstrap copy-paste block: prompts one value at a time (secrets hidden), checks the
   client ID/secret format (rejects `<ID>`/`<SECRET>` placeholders), logs in with `rclone authorize` (prints the link;

@@ -27,12 +27,19 @@ put .config/watcher/firewall-laptop-zone.sh     watcher/firewall-laptop-zone.sh
 for f in watcher-notify watcher-gate watcher-fix watcher-alert watcher-notify@.service watcher-verify.service; do
     put ".config/watcher/system/$f"             "watcher/system/$f"
 done
-for f in watcher-report.service watcher-report.timer systest.service systest.timer; do
+for f in watcher-report.service watcher-report.timer systest.service systest.timer install-smoke.service install-smoke.timer; do
     put ".config/systemd/user/$f"               "watcher/systemd-user/$f"
 done
 
 # --- claude-guard: the AI guardrail
 for f in claude-guard selftest.py install.sh managed-settings.json; do put ".config/claude-guard/$f" "claude-guard/$f"; done
+
+# --- shared interactive UI layer (watcher app, guard console, …)
+put .local/lib/levi/tui.py                      shared/tui.py
+put .local/lib/levi/apps.py                     shared/apps.py
+
+# --- intent watcher: root service + kernel audit, attribution, alert policy, lockdown, `intent` console
+for f in intent selftest.py install.sh intent-watcher.service README.md; do put ".config/intent-watcher/$f" "intent-watcher/$f"; done
 
 # --- deadman: remote lock / locate / wipe, phone-signed orders, away-from-home alert
 put .local/bin/deadman                          deadman/bin/deadman
@@ -50,7 +57,7 @@ put .local/bin/rehearsal                        backup/bin/rehearsal
 # --- update (NVIDIA-safe nightly chain)
 put .local/bin/update                           update/bin/update
 for f in install.sh flatpak-to-rpm.sh; do put ".config/update/$f" "update/$f"; done
-for f in system-update system-update.service nightly-maintenance.service nightly-maintenance.timer 50-system-update.rules; do
+for f in system-update system-update.service nightly-maintenance.service nightly-maintenance.timer 50-system-update.rules start-and-wait; do
     put ".config/update/system/$f"              "update/system/$f"
 done
 
@@ -72,7 +79,7 @@ for f in dots-autosave.service dots-autosave.timer; do put ".config/systemd/user
 
 # --- shell hooks + Claude Code skills that drive the tools
 for f in backup-check.sh update-check.sh remote.sh colors.sh; do put ".bashrc.d/$f" "shell/bashrc.d/$f"; done
-for s in watcher backup update snapshots dots deadman; do put ".claude/skills/$s/SKILL.md" "claude-skills/$s/SKILL.md"; done
+for s in watcher backup update snapshots dots deadman guard; do put ".claude/skills/$s/SKILL.md" "claude-skills/$s/SKILL.md"; done
 
 # --- the architecture document
 cp "$H/Documents/System-Architecture.md" "$REPO/docs/architecture.md"

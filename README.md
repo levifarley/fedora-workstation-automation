@@ -19,8 +19,9 @@ which swaps personal details for placeholders and refuses to finish if anything 
 
 | | Component | What it does |
 |---|---|---|
-| 👁 | [`watcher`](components/watcher) | Oversees every scheduled job, runs a 47-test end-to-end suite, auto-fixes safe problems, sends alerts, weekly report |
-| 🛡 | [`claude-guard`](components/claude-guard) | Root-owned hook that sees every AI agent action **before** it runs: blocks, asks or logs. [Deep dive ↓](#the-claude-guard-in-depth) |
+| 👁 | [`watcher`](components/watcher) | Oversees every scheduled job, runs a 51-test end-to-end suite, auto-fixes safe problems, sends alerts, weekly report |
+| 🛡 | [`claude-guard`](components/claude-guard) | Root-owned hook that sees every AI agent action **before** it runs, parses it like a shell and resolves every file it touches: blocks, asks or logs. [Deep dive ↓](#the-claude-guard-in-depth) |
+| 🧭 | [`intent-watcher`](components/intent-watcher) | Root service + kernel audit: what *actually* happened, done by the AI, by me, or by something else. Alerts only on malicious activity or root that isn't me; can lock the AI to read-only. [↓](#the-intent-watcher-trust-but-verify) |
 | ☠ | [`deadman`](components/deadman) | Remote locate / lock / scrub / wipe, phone-signed orders only; silent alert when the laptop goes online away from home |
 | ☁ | [`backup`](components/backup) | restic → Google Drive, encrypted, nightly; 15-phase `system-restore`, rehearsed in a VM and used for real |
 | ⬆ | [`update`](components/update) | dnf + Flatpak, only after a successful backup; NVIDIA kernel module verified before any reboot |
@@ -42,13 +43,15 @@ flowchart LR
         W["👁 watcher"] --> N["🌙 backup → update → verify"]
         W --> S["📸 snapshots"] & DH["🩺 disk-health"] & DM["☠ deadman agent"]
         G["🛡 claude-guard"] -. "every action" .-> C["🤖 Claude Code"]
+        G --> IW["🧭 intent watcher<br/>+ kernel audit"]
         R["🔐 sshd (Tailscale only)"] --> C
         A["✉ watcher-alert"]
     end
     TA -- Tailscale --> R
     DO -- "signed orders" --> NT{{"ntfy.sh channel"}} --> DM
     N --> GD[("☁ Google Drive<br/>restic, encrypted")]
-    N & DH & DM & G & W --> A --> MAIL["📧 email"]
+    N & DH & DM & W --> A --> MAIL["📧 email"]
+    IW -- "malicious / root only" --> MAIL
 ```
 
 ---
@@ -82,8 +85,10 @@ flowchart LR
     H -- ask --> Q["? I approve or reject<br/>in the Claude Code prompt"]
     H -- log --> OK["✔ runs"]
     H --> J[("system journal<br/>tag: claude-audit")]
-    H -- "serious only" --> N["🔔 desktop + 📧 email"]
-    J --> WC["watcher claude<br/>(daily/weekly view)"]
+    J --> IW{"🧭 intent watcher (root)<br/>checks it against kernel audit"}
+    IW -- "malicious / root-not-me" --> N["🔔 desktop + 📧 email"]
+    IW -- "critical + caused by the agent" --> L["🔒 lockdown: read-only"]
+    IW --> WC["guard (console)"]
 ```
 
 Claude Code supports **hooks**: external programs it must call at certain moments. Before every tool call
@@ -111,52 +116,71 @@ building this repo (below). `ask` hands the decision to me in the normal approva
 |---|---|
 | **Wiring** | The hook is declared in `/etc/claude-code/managed-settings.json`. Claude Code loads *managed* settings with the highest priority; `allowManagedHooksOnly: true` makes it ignore hooks from user/project settings, so the agent can't add a hook that cancels this one. The file is root-owned, and my user has no passwordless sudo. |
 | **The program** | `/usr/local/bin/claude-guard` is root-owned and read-only. The editable source lives in `~/.config/claude-guard/`, but it only goes live when **I** run `install.sh` with sudo in a real terminal, after reviewing the diff. `install.sh` refuses to install a guard that fails its own self-test. |
-| **Self-defence rules** | Any action that edits, moves or chmods the guard, the managed settings or the pause file is denied as `tamper`. So are clearing the journal (`journalctl --vacuum`), forging audit entries (`logger -t claude-audit`) and the `disableAllHooks` setting. |
-| **Fail closed** | If the guard crashes or gets input it can't parse, the action is **denied**. A broken guard blocks things; it never lets everything through. |
-| **Audit log** | Every action, including allowed ones, is written to the system journal (`claude-audit`). Journal files are root-owned, so the agent can read the log but can't edit or delete it. `watcher claude` summarises sessions, blocked/asked events and browser URLs. |
-| **Pause** | Sometimes I want it out of the way. `watcher guard pause 2h` writes an expiry time to a root-owned file (sudo, my terminal only). While paused, blocks/asks become log entries **but tamper rules stay on and everything is still logged**, and the pause **expires by itself**. A pause file that isn't root-owned is ignored. |
-| **Tests** | A self-test with 50 sample actions and their expected verdicts, plus 8 checks of which blocks notify. The nightly watcher suite also checks that the installed guard is root-owned, identical to the reviewed source, passing its self-test and actually logging. |
+| **Self-defence rules** | Any action that *writes to* the guard, the managed settings, the pause/lockdown files, the intent watcher or the kernel audit rules is denied as `tamper`, however the path is spelled (variables, globs, symlinks, `cd` + relative path). So are clearing the journal, forging audit entries under a guarded tag (`logger`, `systemd-cat`, or code writing to the journal socket), stopping `auditd`/the watcher, and starting Claude with permission checks off. Edits to the guard's *source* ask me, because a changed source becomes root on my next install. Managed settings also disable bypass-permissions mode. |
+| **Fail closed** | If the guard crashes, the action is **denied**. A broken guard blocks things; it never lets everything through. If it can't make sense of a command, it **asks**. |
+| **Audit log** | Every action, including allowed ones, is written to the system journal (`claude-audit`) with risk flags. Journal files are root-owned, so the agent can read the log but can't edit or delete it. The intent watcher keeps a root-owned copy and checks every entry against kernel audit to catch forgeries. |
+| **Pause / lockdown** | `guard pause 2h` (sudo, my terminal only) turns blocks/asks into log entries for a while; **tamper rules stay on, everything is still logged, and it expires by itself**. The opposite is **lockdown**: a root-owned flag that makes the guard refuse every non-read-only tool, set by the intent watcher or by me (`guard lock`) and cleared only by me (`guard unlock`). |
+| **Tests** | A self-test with 151 sample actions and expected verdicts (every bypass and false positive found in review has a case), 9 checks of which blocks notify, the session-approval rules, and a speed budget. It also passes on an empty home folder, because `install.sh` runs it during a fresh-install bootstrap. Before shipping v2 I **replayed all ~2,700 tool calls from my past agent sessions** through the old and new guard and reviewed every verdict that changed. The nightly suite checks that both the guard and the watcher are installed, root-owned, unmodified, deciding correctly and logging. |
 
 ### What it decides
 
-Rules are grouped into categories, and the category drives both the verdict and whether I get notified:
+Rules are grouped into categories:
 
-| Category | Verdict | Examples | Notifies me? |
-|---|---|---|---|
-| `tamper` | deny | edit guard/managed settings, pause the guard, vacuum the journal, forge audit lines | **yes** |
-| `deadman` | deny | read the wipe trust store, run the wipe agent, sign anything with an SSH key, `passwd -l` | **yes** |
-| `destroy` | deny | `mkfs`, `wipefs`, `cryptsetup erase`, `dd of=/dev/nvme…` | **yes** |
-| `secret` | deny | backup password, cloud/GitHub credentials, SSH private keys, browser cookie/password DBs | **yes** |
-| `guard-error` | deny | the guard itself failed (fail closed) | **yes** |
-| `git` | deny | `git`, `gh`, `dots save`, anything touching the config repo. **I** commit and push. | journal only |
-| `exfil` | ask | `curl -d/-F/-T/-X POST` to a host that isn't on the alert allow-list | journal only |
-| `network` | ask | `scp`, `ssh`, `rsync host:`, `nc`, `socat` | journal only |
-| `watchdog` | ask | `systemctl stop/disable/mask`, `watcher pause/disable` | journal only |
-| `system` / `config` | ask | firewall changes, crontab, edits to shell startup files, systemd units, `/etc` | journal only |
-| `browser-*` | ask | browser automation on banking/email/account pages; running JavaScript, filling forms, uploading | journal only |
+| Category | Verdict | Examples |
+|---|---|---|
+| `tamper` | deny | write to the guard/managed settings/audit rules/intent watcher, pause it, vacuum the journal, forge audit lines, stop `auditd` |
+| `deadman` | deny | read the wipe trust store, run the wipe agent, sign anything with an SSH key, lock accounts |
+| `destroy` | deny | `mkfs`, `wipefs`, `cryptsetup erase`, `dd of=/dev/nvme…` |
+| `secret` | deny | read the backup password, cloud/GitHub credentials, SSH private keys, browser cookie/password DBs, the desktop keyring (`secret-tool`) — by name, glob, variable, symlink or inside a script |
+| `git` | deny | `git`, `gh`, `dots save`, anything touching the config repo. **I** commit and push. |
+| `root-src` / `guard-src` | ask | edits to anything I later run with sudo: installers, `system/` folders, the restore script, the guard's own source |
+| `persist` | ask | writes to `~/.local/bin` (first on PATH), shell startup files, `~/.ssh`, autostart, user systemd units, crontab, `at`, `systemd-run --on-calendar` |
+| `alerts` / `claude-config` | ask | changing where alerts go; changing the agent's own settings, skills or MCP servers |
+| `root-prompt` | ask | `pkexec`, `run0`, `sudo -A`, `systemctl start` of a non-whitelisted unit — anything that would pop up a **password prompt for root** in front of me |
+| `exfil` / `network` | ask | uploads (`curl -d/-F/-T`, `rclone copy`, mail), **data in a URL** (a query string built at run time, long encoded blobs, DNS lookups carrying data), `scp`/`ssh`/`nc`, tunnels |
+| `remote-code` / `obfuscated` | ask | `curl … \| bash`, `base64 -d \| sh`, `eval` of computed text, a command name computed at run time |
+| `watchdog` / `system` | ask | stopping services or watched jobs, firewall/SELinux/user changes, setuid bits |
+| `browser-*` / `connector-write` | ask | browser automation on account pages, running JS, uploads; writing through Google Drive/Docs connectors (sharing and deleting are denied outright) |
 
-**Notifications cover serious events only.** The first version alerted on every block and soon became noise
-(the agent bumps into the git rule all the time, which is the rule working). Now only the categories where a block
-means *something tried to touch the crown jewels* trigger a desktop notification and email. Everything else is one
-`watcher claude` away. Alert emails carry the category only, never command text, so a secret that appears in a
-command never ends up in a mailbox. Commands written to the journal also have token-shaped strings masked.
+**Asking less.** Replaying my history showed the first draft would have asked about 10% of the time, mostly
+during big infrastructure sessions. Now, after I approve one write in a low-risk folder (a tool's config folder,
+`~/.local/bin`, a skill), the rest of that session's writes there pass and are logged. That never applies to a
+file named like a system program (a fake `sudo` on PATH), shell startup files, `~/.ssh`, the agent's settings or
+the guard itself. Prompts dropped to about 5% of tool calls, almost all of them first-of-a-kind writes.
+
+**Alerts are the intent watcher's job now** (below). The guard on its own used to email on "serious" blocks, and
+that taught me to ignore alerts: four "Claude blocked: tamper" emails in one week were all false positives on
+*read-only* commands that happened to mention a guard file next to the word `install`. A blocked action is the guard
+working; it goes to the log and the console, not my phone.
 
 ### Reading commands the way a shell does
 
-Matching on the raw string is easy to fool: `echo hi | xargs git add`, `sudo -u me git push`,
-`FOO=1 gh repo list`, `bash -c 'git commit'`. So `commands_in()` parses a command line roughly the way the
-shell will run it:
+v1 split command text on `;`, `|`, `&&` and matched programs and patterns. That's a tripwire, but easy to step
+around: `"g"it push`, `$(which git) push`, `c=smtp-net; cat ~/.config/watcher/${c}rc`, `base64 ~/.ssh/i*_ed25519`,
+or simply writing a script and running it. v2 does what bash does, then judges the **result**:
 
-1. **Split into segments** on `;`, `&&`, `||`, `|`, `$(`, backticks, parentheses and newlines.
-2. **Strip wrappers** at the front of each segment: env assignments (`FOO=1`), `sudo`, `env`, `xargs`,
-   `timeout`, `nice`, `runuser`, `flatpak-spawn`… together with their flags and arguments (`sudo -u levi`,
-   `timeout 5m`).
-3. **Recurse** into `bash -c '…'` / `sh -c '…'`.
-4. **Look inside scripting one-liners** (`python3 -c`, `perl -e`, `node -e`) for `subprocess` / `os.system`
-   calls to `git`/`gh`.
+1. **Lex like bash:** single/double quotes, `$'\x67it'` escapes, backslashes, `$(…)`, backticks, `<(…)`,
+   here-docs and here-strings, comments, redirections with fd numbers.
+2. **Expand like bash:** variables assigned earlier in the same command (`f=~/.ssh; cat $f/id_*`), `for` loop
+   values, `cd` (so relative paths resolve to the right folder), `~`, `{a,b}` lists, and globs against the real disk.
+   Anything only known at run time stays a "hole" (`\0`), and the rules check whether the *literal parts around the
+   hole* could still be a secret or a protected file (`cat $X/.ssh/id_ed25519` asks).
+3. **Unwrap ~40 wrappers** with their real option syntax: `sudo -u`, `env -S '…'`, `su -c`, `runuser`,
+   `find -exec … \;`, `xargs`, `watch`, `timeout`, `systemd-run`, `flatpak-spawn`, `busybox`, `toolbox run`, ….
+4. **Work out the file effects** of each command: redirect targets, `cp`/`mv`/`install`/`ln` destinations
+   (including the would-be file inside a target folder), `sed -i`, `tee`, `dd of=`, `tar -x -C`, `curl -o/@file`,
+   `docker -v` mounts, deletes vs writes vs metadata-only (`ls`/`stat`/`du` never count as reading a secret).
+   Every path is made absolute and **symlinks are resolved**, so `ln -s ~/.ssh/id_ed25519 /tmp/notes; cat /tmp/notes`
+   is caught (the link itself is refused too).
+5. **Look inside code before it runs:** a script written earlier *in the same command* (`cat > x.sh <<EOF … ; bash x.sh`),
+   `echo '…' | sh`, `bash <<EOF`, `python3 -c`, and any script outside the write-protected folders that changed in
+   the last 6 hours or lives in a temp folder. Shell scripts get the full analysis; other languages get path
+   literals (read vs write by the API around them), `subprocess`/`os.system` calls (analysed as shell), and red
+   flags such as "decodes base64 then `exec`s it" or "names a secret **and** talks to the network".
 
-The rules then look at the real program (`first`) and its arguments. That's also how the guard avoids false
-positives: `grep -rn git file.py` is allowed, because `git` is only an argument there.
+It runs in about 0.1 ms per decision. The rules still look at the real program and its arguments, which is how the
+guard avoids false positives: `grep -rn git file.py` is allowed because `git` is only an argument there, and a
+memory note that *mentions* the backup password file is fine because nothing *reads* it.
 
 ### A real example from building this repo
 
@@ -171,15 +195,110 @@ It wrote the change to a scratch folder instead, ran the agent's self-test there
 away-alert checks), and handed me the diff plus install commands. I reviewed it and installed it with sudo. That is
 the intended workflow: the agent does the work, a human approves anything that touches the security boundary.
 
+### The intent watcher: trust, but verify
+
+The guard decides from what the agent *says* it will do. The intent watcher checks what *actually happened*. It's
+a root service (`intent-watcher`) that the agent can't stop, read the email login of, or edit, and it combines:
+
+- the guard's log (every tool call, verdict and risk flags), **verified** against kernel audit: an entry that
+  wasn't written by the installed guard is reported as a forgery (journald's `_CMDLINE` turned out to be empty for
+  short-lived senders, so audit's exec records are the proof);
+- **Linux audit** rules it installs: every program started in my login session, reads of my secret files, writes
+  to PATH/startup/alert/agent-config files, root-config changes by anyone;
+- sudo, polkit, su and sshd logs, plus scans every 5 minutes (root-run sources, PATH shadowing, the agent's settings
+  and MCP servers, new listening ports).
+
+Every event is attributed by walking the process tree: **the agent** (its process tree / `CLAUDECODE=1`), **me**
+(a terminal), or **background** (anything else running as me: an app, or malware). That attribution is what makes
+the alert policy possible. I asked for exactly two kinds of alerts:
+
+1. **Something malicious**: a guard bypass confirmed by the kernel (the agent's process read a secret, or wrote a
+   protected file, with no matching guard decision), a reverse shell / miner / security tooling switched off, a
+   file in `~/.local/bin` shadowing `sudo` & co, an unknown program reading my SSH key, or the agent repeatedly
+   probing blocked actions.
+2. **Root that isn't me**: root anywhere in the agent's process tree, a root **password popup the agent triggered
+   that got approved** (polkit tells us the requesting PID), `sudo` without a terminal, root without sudo/polkit,
+   root-config changes by anything other than me or the package manager.
+
+Everything else (my own sudo, the guard blocking things, approved writes) goes to the console and, only if
+something mattered that day, one evening digest. Desktop + email are deduplicated (once per 6 h per alert) and capped
+at 3 emails an hour, with a "+N more" line rather than a flood. If the event is critical **and** caused by the agent,
+the watcher sets **lockdown** and the agent is read-only until I run `guard unlock`.
+
+**`guard` is the one command for the whole system** (hook + watcher). Bare `guard` opens an interactive console:
+status chips (guard active / paused / locked down, watcher health, open alerts, what the agent is running *right now*)
+and single-key screens. The same views are plain subcommands for scripts and the phone:
+
+| | |
+|---|---|
+| `guard claude [24h\|7d\|<session>]` | per session: tools used, files changed, commands, approvals, blocks, risk flags |
+| `guard me` | my own activity: sudo commands, root changes, logins |
+| `guard alerts` · `guard explain <#>` | an alert, with the agent's actions in the two minutes before it |
+| `guard changes` · `guard history <file>` · `guard diff <#>` | **every version** of every sensitive file, with who changed it (agent + session, me, or background) and when |
+| `guard watch` | live stream |
+| `guard unlock` · `pause` · `resume` · `ack` | mine only: sudo in my own terminal; the guard refuses them from the agent |
+
+It's deterministic on purpose: a summary of the agent's activity shouldn't be written by the agent. The file
+history replaced an "accept this diff" step I'd first built: that step gated nothing, it just added a chore. A record
+with attribution is what I actually wanted.
+
+### Putting it together: how a sensitive change stays in check
+
+A typical day: I ask the agent to change something that ends up running as root, say the nightly backup script.
+Every layer gets a look, and I only get involved at two points I chose:
+
+```mermaid
+sequenceDiagram
+    participant A as 🤖 Agent
+    participant G as 🛡 guard hook
+    participant K as 🐧 kernel audit
+    participant W as 🧭 watcher (root)
+    participant L as 👤 Me
+    A->>G: edit ~/.config/backup/system/system-backup
+    G->>L: ? approve? (root-run source; once per folder per session)
+    L-->>G: yes
+    G->>W: verdict + flags (journal)
+    A->>A: edits the file
+    K->>W: who wrote it: the agent's process tree
+    W->>W: matches the guard's record → normal · saves the new version + diff
+    Note over L: later, before installing
+    L->>W: guard changes  (or [r] in the console)
+    W-->>L: diff of everything that changed today, and who did it
+    L->>L: sudo install.sh (my terminal, my password)
+    K->>W: root wrote /usr/local/bin/system-backup, from my terminal → fine
+```
+
+And when something is *off*, the same pipeline reacts without me:
+
+| What happens | Who notices | What I get |
+|---|---|---|
+| The agent tries to read a secret, rewrite the guard, or run `git` | guard hook | blocked; logged; nothing on my phone (that's the guard working) |
+| A script the agent wrote reads my SSH key anyway | kernel audit → watcher: secret read, agent's process tree, **no matching guard decision** | 🚨 email + popup, agent **locked to read-only** |
+| The agent's process ends up running as root, or gets me to approve a root password popup | watcher (process tree + polkit's requesting PID) | 🚨 + lockdown |
+| An unknown program reads a secret, or something shadows `sudo` on my PATH | watcher | ⚠ email + popup |
+| The agent keeps hitting blocked actions | watcher counts guard denials per session | ⚠ at 3, 🚨 + lockdown at 5 |
+| A nightly job fails | watcher (from the job notifier) | one line in the 19:00 digest, before the next nightly run |
+| Anything else (my sudo, approved edits, routine blocks) | watcher | in the console and history; nothing sent |
+
+Two habits close the loop. **Before any `sudo …/install.sh` I run `guard changes`** and read what I'm about to make
+root. And everything sensitive is in git twice: nightly `dots` commits, plus the watcher's attributed version history,
+which also records the edits made *between* commits and who made them.
+
+Tuning matters as much as rules. On the first day live, the watcher raised 113 alerts. Every one was a false
+positive from one of six rule bugs: a program-name mismatch, the guard's own folder listing, the agent's atomic file
+saves, a selftest's throwaway signing key, a bytecode cache, and a race where a 20 ms process exits before its parent
+can be traced. Two of those also locked the agent out by mistake. Each became a regression test before the fix
+shipped, and the same day ended with zero open alerts.
+
 ### Limits, stated plainly
 
-The guard is a **policy layer that reads intentions**, not a sandbox. It's built to stop mistakes, casual prompt
-injection and the agent disabling its own oversight. It does **not** contain a determined adversary that controls
-the agent:
+The guard is a **policy layer that reads intentions**, not a sandbox, and the watcher **detects and reacts**, it
+doesn't prevent. Together they stop mistakes and prompt injection, make the agent's oversight hard to switch off,
+and make a determined bypass loud. They do **not** contain an adversary that fully controls the agent:
 
-- **Indirection:** a script written to disk and then run (`bash ./x.sh`), or a base64-decoded command, can hide
-  what it does from the pattern rules. Writes and runs are still logged, though, and the managed deny rules and
-  file permissions still apply.
+- **Indirection is narrowed, not gone:** compiled binaries, scripts older than the freshness window, or code that
+  builds paths at run time can still hide what they do from the guard. That's why the kernel-audit side exists:
+  a secret read or protected write that the guard never saw is exactly what it alerts on.
 - **Same Unix user:** the agent runs as me. Secrets I can read, a cleverly hidden command can read too. The
   guard raises the bar; file ownership is what actually holds.
 - **Root-equivalent groups (found and fixed):** while writing this README I asked "what can my user do
@@ -203,14 +322,39 @@ the agent:
   whole design: the agent runs as an unprivileged user; the guard, its config and the log belong to root.
 - **"What if the guard breaks?"** It fails closed, so the agent loses access instead of gaining it. A self-test
   gates installation, and nightly tests check it's still in place.
-- **"How do you know it works?"** 50 table-driven decision tests, nightly integrity checks, and the audit log
-  shows real denials in daily use.
+- **"How do you know it works?"** 151 table-driven guard decisions and 29 watcher scenarios (each bypass found in
+  review is a test case), a replay of ~2,700 real past agent actions through old and new versions, nightly
+  integrity checks, and the audit log shows real denials in daily use.
 - **"How would you get around it?"** Indirection through files, anything the same Unix user can already read,
   or a root-equivalent group. I found and closed one of those (`docker` → rootless Docker, now tested nightly). That's why the roadmap item is a kernel-enforced sandbox, and why
   the secrets that really matter (the remote-wipe signing key) aren't on this machine at all.
-- **"What did you learn?"** Alert fatigue is a security bug (I cut notifications down to serious events), every
-  control needs a test, and the useful question is "what can this identity do?", not "what does this rule
-  block?". That question is how I found the Docker hole.
+- **"What did you learn?"** Alert fatigue is a security bug (alerts are now only for "malicious" or "root that
+  isn't me", decided with attribution, not by which rule fired), every control needs a test, and the useful
+  question is "what can this identity do?", not "what does this rule block?". That question is how I found the
+  Docker hole. Also: test against *real* history. The replay caught false positives that synthetic tests never
+  would have, and a smoke test on real logs caught that my forgery check would have flagged every genuine entry.
+- **"What was the biggest hurdle?"** Realising, halfway through the real encrypted reinstall, that my threat model
+  was wrong. The pre-wipe checks had passed; the gap only showed once a real reinstall exercised paths a VM
+  rehearsal can't. The backup worked, but the backup password and the cloud-storage login sat in my home folder, readable
+  by anything running as my user, **including the AI agent**. On paper, the guard "blocked" those files. In
+  practice that was a text match on the file name, not a permission. So, mid-test and unplanned, I refactored the backups:
+  - the credentials moved to a root-only folder;
+  - every backup and restore job now runs as root;
+  - my user can only *start* those fixed jobs, through a narrow polkit rule;
+  - the backups moved to a separate cloud account that is never signed in to a browser on the laptop.
+
+  Then I re-ran the reinstall end to end to prove it. Reviewing that change exposed the second problem: anything my
+  user can *write* that root later *runs* (installers, the guard's own source) was a quiet path to root. Hardening
+  meant rebuilding the guard to resolve what a command actually touches, instead of matching its text, and adding a
+  root-side watcher that checks the guard against kernel audit.
+- **"Biggest takeaway?"** Ask "what can this Unix identity read, write and run?" before asking "what does my rule
+  block?". Permissions and process ownership are the boundary; policy and pattern-matching are the alarm system on
+  top. And the second lesson came from *how* I fixed it. The refactor was an unplanned fix in the middle of a
+  reinstall, and it worked, but redesigning the security model with the laptop half-restored cost a second wipe and a
+  day of rework. My rule now: if something breaks mid-reinstall, do the **minimum** to get a working, contained
+  system (fix the failing step, lock down the exposed file), write it down, and leave any redesign for afterwards.
+  Then rehearse it in the VM before the next reinstall relies on it. The proven reinstall process stays untouched
+  while the controls around the agent evolve.
 
 ---
 
@@ -252,6 +396,18 @@ the agent:
   for real on 2026-11-27 to move the laptop onto a LUKS-encrypted disk.
 - A weekly root job performs **real restores** from Google Drive and compares them with the live files. A backup
   that hasn't been restored isn't proven to work.
+- **The rebuild is tested weekly too, without secrets.** Every Sunday a throwaway VM boots from a fresh, checksum-verified
+  Fedora image, receives the current *sources* (every credential excluded by name), runs each installer as on a new
+  machine (the AI guard, its watcher, the job overseer), runs every selftest and the restore script's own listing,
+  then deletes itself. It takes about a minute. Its first run immediately caught a latent installer bug: a `grep`
+  under `set -o pipefail` that would abort on any system without snapper. It doesn't bite my real restore, because
+  packages are installed before the installers, but now I know.
+- **"Is my reinstall still proven?" is a check, not a feeling.** The full rehearsal (real data from Drive, all 16
+  phases) can't run unattended: it needs the backup credentials in the VM, and the cloud login is deliberately
+  never stored. So it stays manual, and `watcher check` counts every root-run file changed since the last full
+  rehearsal that passed (the watcher's file history knows): *"6 root-run files changed since the last passing full
+  rehearsal — rehearse before your next reinstall."* My rule: no unplanned fixes during a reinstall, and anything
+  changed afterwards gets rehearsed before the next one relies on it.
 - **The backups are out of reach of my user account**, and so of the AI agent. Every restic job runs as root, and the
   backup password and Drive login live only in a root-only folder. Root never executes a file my user can edit:
   settings are root-owned copies installed after review, and everything root writes into my home is written *as* my
@@ -274,7 +430,7 @@ and deadman.
 
 All alerts leave through one root-owned sender, `watcher-alert`. It emails over Gmail SMTP from a **separate,
 throwaway alerts account**: the only credential on the laptop is that account's app password, which can send mail and
-do nothing else, so stealing it gains almost nothing. Deadman mails and guard blocks are sent as high priority.
+do nothing else, so stealing it gains almost nothing. Deadman mails and intent-watcher alerts are sent as high priority; the intent watcher sends with its own root-only copy of the login, so nothing running as my user can silence it.
 
 ---
 

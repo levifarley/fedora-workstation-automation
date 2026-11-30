@@ -13,6 +13,8 @@
 #   rehearsal view        open Boxes to watch the VM's screen
 #   rehearsal stop        shut it down
 #   rehearsal destroy     delete the VM and its disk (the downloaded base image is kept for next time)
+#   rehearsal smoke       weekly installer smoke test: a separate throwaway VM installs the current guard / watcher /
+#                         backup sources (no secrets) and runs every selftest (watched job install-smoke, Sun 14:00)
 # The VM never writes to Drive/GitHub or sends phone alerts (system-restore --rehearsal pauses all jobs and removes those logins).
 set -uo pipefail
 NAME=restore-rehearsal
@@ -87,6 +89,110 @@ EOF
     V define "$DIR/$NAME.xml" >/dev/null && echo "${G}✔ VM '$NAME' defined (8 GB RAM, 4 CPUs, 80 GB disk) — next: rehearsal start${N}"
 }
 
+# ---------------------------------------------------------------- weekly installer smoke test (rehearsal smoke)
+# A SEPARATE throwaway VM (never restore-rehearsal, which has held real credentials): fresh disk from the verified
+# Fedora image every run, the current SOURCES copied in with every secret excluded, each installer run on a clean
+# system, every selftest run, then the VM and its disk are deleted. Result: ~/.local/state/rehearsal/smoke.txt
+SMOKE=install-smoke; SPORT=2223; SDIR="$DIR/smoke"; SOUT="$HOME/.local/state/rehearsal"
+SSH2() { ssh -i "$KEY" -p $SPORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 levi@127.0.0.1 "$@"; }
+
+base_image() {
+    [ -d "$DIR" ] || { btrfs subvolume create "$DIR" >/dev/null 2>&1 || mkdir -p "$DIR"; chattr +C "$DIR" 2>/dev/null; }
+    mkdir -p "$(dirname "$KEY")"; [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -C rehearsal-vm -f "$KEY"
+    [ -f "$DIR/$IMG.verified" ] && return 0
+    curl -fsSL -o "$DIR/$IMG" "$IMG_URL/$IMG" && curl -fsSL -o "$DIR/$SUMS" "$IMG_URL/$SUMS" &&
+        (cd "$DIR" && grep "SHA256 ($IMG)" "$SUMS" | sha256sum -c --quiet) && touch "$DIR/$IMG.verified" && return 0
+    rm -f "$DIR/$IMG"; return 1
+}
+
+smoke_cleanup() { V destroy $SMOKE >/dev/null 2>&1; rm -rf "$SDIR"; }
+
+smoke() {
+    mkdir -p "$SOUT"; local res="$SOUT/smoke.txt" log="$SOUT/smoke.log" t0=$(date +%s)
+    : >"$log"
+    sfail() { { echo "FAILED · $1 · $(date '+%a %d %b %H:%M')"; grep '^✘' "$log" | head -15 | sed 's/^/  - /'; } >"$res"; cat "$res"; smoke_cleanup; exit 1; }
+    trap smoke_cleanup EXIT
+    echo "${B}▶ installer smoke test${N} (fresh Fedora VM · current sources · no secrets)"
+    base_image || sfail "couldn't get/verify the Fedora base image"
+    smoke_cleanup; mkdir -p "$SDIR/seed"
+    qemu-img create -q -f qcow2 -b "$DIR/$IMG" -F qcow2 "$SDIR/disk.qcow2" 30G || sfail "qemu-img failed"
+    cat >"$SDIR/seed/user-data" <<EOF
+#cloud-config
+hostname: fedora-smoke
+users:
+  - name: levi
+    groups: [wheel]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys: ["$(cat "$KEY.pub")"]
+growpart: {mode: auto, devices: ["/"]}
+EOF
+    echo "instance-id: smoke-$(date +%s)" >"$SDIR/seed/meta-data"
+    genisoimage -quiet -output "$SDIR/seed.iso" -volid cidata -joliet -rock "$SDIR/seed/user-data" "$SDIR/seed/meta-data" || sfail "seed iso failed"
+    cat >"$SDIR/vm.xml" <<EOF
+<domain type='kvm'><name>$SMOKE</name><title>Installer smoke test (throwaway, deleted after each run)</title>
+  <memory unit='GiB'>4</memory><vcpu>2</vcpu>
+  <os><type arch='x86_64' machine='q35'>hvm</type><boot dev='hd'/></os><features><acpi/><apic/></features>
+  <cpu mode='host-passthrough'/>
+  <devices>
+    <disk type='file' device='disk'><driver name='qemu' type='qcow2' discard='unmap'/><source file='$SDIR/disk.qcow2'/><target dev='vda' bus='virtio'/></disk>
+    <disk type='file' device='cdrom'><driver name='qemu' type='raw'/><source file='$SDIR/seed.iso'/><target dev='sda' bus='sata'/><readonly/></disk>
+    <interface type='user'><backend type='passt'/><portForward proto='tcp' address='127.0.0.1'><range start='$SPORT' to='22'/></portForward><model type='virtio'/></interface>
+    <serial type='pty'/><rng model='virtio'><backend model='random'>/dev/urandom</backend></rng>
+  </devices></domain>
+EOF
+    V create "$SDIR/vm.xml" >/dev/null || sfail "VM didn't start"
+    local up=0; for _ in $(seq 1 90); do SSH2 true 2>/dev/null && { up=1; break; }; sleep 4; done
+    [ $up = 1 ] || sfail "VM never answered SSH"
+    SSH2 'cloud-init status --wait >/dev/null 2>&1; true'
+    # sources only — every credential excluded by name (and the 190 MB agy binary / claude symlink skipped)
+    tar -C "$HOME" -czf "$SDIR/src.tgz" \
+        --exclude='smtp-netrc' --exclude='ntfy-topic' --exclude='healthchecks-url' --exclude='alerts.conf' \
+        --exclude='*rclone*' --exclude='restic-password' --exclude='*_ed25519*' --exclude='*.pem' --exclude='*.key' \
+        --exclude='.config/deadman/phone' --exclude='__pycache__' --exclude='.local/bin/agy' --exclude='.local/bin/claude' \
+        .config/claude-guard .config/intent-watcher .config/watcher .config/backup .config/update .config/snapshots \
+        .config/deadman .config/remote .config/disk-health .local/bin .local/lib/levi .bashrc.d 2>>"$log" || sfail "packing sources failed"
+    scp -i "$KEY" -P $SPORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        "$SDIR/src.tgz" levi@127.0.0.1:src.tgz 2>>"$log" || sfail "copy into VM failed"
+    SSH2 'bash -s' >>"$log" 2>&1 <<'REMOTE'
+set -u
+cd ~ && tar -xzf src.tgz && rm src.tgz
+ok() { echo "✔ $1"; }; bad() { echo "✘ $1"; }
+chk() { local n="$1"; shift; if out=$("$@" 2>&1); then ok "$n"; else bad "$n: $(tail -3 <<<"$out" | tr '\n' ' ' | rev | cut -c1-260 | rev)"; fi; }
+# what system-restore's `packages` phase has installed by the time the installers run (snapper, polkit, …)
+sudo dnf -y -q install jq audit python3 snapper polkit restic rclone smartmontools >/dev/null 2>&1; sudo systemctl enable --now auditd >/dev/null 2>&1
+# 1. every script parses
+n=0; badf=""
+for f in ~/.local/bin/* ~/.local/lib/levi/*.py ~/.config/*/install.sh ~/.config/*/system/* ~/.config/backup/system-restore ~/.config/backup/bootstrap.sh ~/.config/claude-guard/claude-guard ~/.config/intent-watcher/intent; do
+    [ -f "$f" ] || continue; h=$(head -c 64 "$f" | head -1)
+    case "$h" in *bash*|*/sh*) bash -n "$f" 2>/dev/null || badf="$badf ${f#$HOME/}" ;;
+                 *python*) python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$f" 2>/dev/null || badf="$badf ${f#$HOME/}" ;;
+                 *) continue ;; esac; n=$((n+1))
+done
+[ -z "$badf" ] && ok "syntax: $n scripts parse" || bad "syntax errors in:$badf"
+# 2. the Claude guard installs on a clean system and decides correctly
+chk "guard: install.sh on a fresh system" bash ~/.config/claude-guard/install.sh
+chk "guard: installed selftest" python3 -I ~/.config/claude-guard/selftest.py
+chk "guard: hook denies \`git push\`" bash -c 'echo "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"smoke\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git push\"}}" | /usr/local/bin/claude-guard | grep -q "\"deny\""'
+# 3. the intent watcher installs, starts and passes its selftest
+chk "watcher (intent): install.sh" bash ~/.config/intent-watcher/install.sh
+chk "watcher (intent): service running" systemctl is-active --quiet intent-watcher
+chk "watcher (intent): installed selftest" python3 -I ~/.config/intent-watcher/selftest.py /usr/local/bin/intent
+chk "guard console: guard status" env TUI=0 /usr/local/bin/guard status
+# 4. the job overseer installs and runs
+chk "watcher: install.sh" bash ~/.config/watcher/install.sh
+chk "watcher: status" env TUI=0 ~/.local/bin/watcher status
+chk "watcher: brief (phone view)" env COLUMNS=45 ~/.local/bin/watcher brief
+chk "restore: system-restore --list" ~/.config/backup/system-restore --list
+REMOTE
+    local passed failed; passed=$(grep -c '^✔' "$log"); failed=$(grep -c '^✘' "$log")
+    [ "$passed" -ge 10 ] || sfail "only $passed checks ran (see $log)"
+    [ "$failed" = 0 ] || sfail "$failed of $((passed + failed)) checks failed"
+    { echo "OK · $passed checks passed on a fresh Fedora VM · took $(( $(date +%s) - t0 ))s · $(date '+%a %d %b %H:%M')"; } >"$res"
+    cat "$res"
+}
+
 wait_ssh() {
     echo -n "waiting for the VM to answer"
     for _ in $(seq 1 90); do SSH true 2>/dev/null && { echo " ${G}✔${N}"; return 0; }; echo -n .; sleep 4; done
@@ -128,7 +234,14 @@ case "${1:-help}" in
     report)
         echo "${B}Notes${N}"; SSH 'cat ~/.local/state/system-restore/notes.txt 2>/dev/null || echo "(none)"' | sed 's/^/  • /'
         echo "${B}Packages that didn't install${N}"; SSH 'cat ~/.local/state/system-restore/packages-missing.txt 2>/dev/null' | paste -sd' ' | fold -w 110 -s | sed 's/^/  /'
-        echo "${B}Tests inside the VM${N}"; SSH 'cat ~/.local/state/system-restore/verify-tests.txt 2>/dev/null' | sed 's/\x1b\[[0-9;]*m//g' | grep -E '✘|passed' ;;
+        echo "${B}Tests inside the VM${N}"; SSH 'cat ~/.local/state/system-restore/verify-tests.txt 2>/dev/null' | sed 's/\x1b\[[0-9;]*m//g' | grep -E '✘|passed'
+        # a complete pass (all 16 phases done + in-VM tests with 0 failed) resets watcher's "rehearse before reinstall" note
+        nd=$(SSH 'n=0; for p in tools stage repos packages nvidia home usrlocal flatpak identity installers deadman docker services dconf etc verify; do [ -f ~/.local/state/system-restore/$p ] && n=$((n+1)); done; echo $n')
+        if [ "${nd:-0}" = 16 ] && SSH 'grep -q " 0 failed" ~/.local/state/system-restore/verify-tests.txt'; then
+            mkdir -p "$SOUT"; echo "$(date +%s) $(date '+%F %H:%M') full rehearsal passed" >"$SOUT/last-full-pass"
+            echo "${G}✔ full rehearsal passed — recorded (watcher stops suggesting one)${N}"
+        else echo "${Y}not a complete pass yet ($nd/16 phases)${N}"; fi ;;
+    smoke)   smoke ;;
     unlock)  # locked out (e.g. the restored firewall dropped SSH): re-run cloud-init on next boot to re-open SSH, then power-cycle
              sed -i "s/^instance-id: .*/instance-id: $NAME-$(date +%s)/" "$DIR/seed/meta-data"
              grep -q 'add-service=ssh' "$DIR/seed/user-data" ||

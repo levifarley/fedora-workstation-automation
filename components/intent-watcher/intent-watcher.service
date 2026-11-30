@@ -1,0 +1,24 @@
+[Unit]
+X-Watcher-Name=intent-watcher
+X-Watcher-State=/var/lib/intent-watcher/status
+X-Watcher-SuccessFile=/var/lib/intent-watcher/heartbeat
+X-Watcher-MaxAge=15m
+OnFailure=watcher-notify@%n.service
+Description=Intent watcher: who did what on this laptop (Claude / you / background), alerts only on malicious or root, Claude lockdown
+After=auditd.service systemd-journald.service
+Wants=auditd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/intent daemon
+Restart=always
+RestartSec=5
+Nice=5
+# reads logs + your home; writes only its own state and the lockdown flag
+ProtectSystem=strict
+ReadWritePaths=/var/lib/intent-watcher /etc/claude-code
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

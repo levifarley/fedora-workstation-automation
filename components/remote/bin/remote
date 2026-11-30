@@ -8,6 +8,9 @@
 set -uo pipefail
 B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; D=$'\e[2m'; N=$'\e[0m'
 ok() { [ "$1" = 1 ] && echo "${G}✔${N}" || echo "${R}✘${N}"; }
+# interactive view: bare `remote` in a terminal, or `remote ui` (plain output everywhere else; TUI=0 forces plain)
+APP="$HOME/.local/lib/levi/apps.py"
+if [ -f "$APP" ] && { [ "${1:-}" = ui ] || { [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ "${TUI:-1}" != 0 ]; }; }; then exec python3 -I "$APP" remote; fi
 
 case "${1:-status}" in
     status)

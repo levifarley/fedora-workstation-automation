@@ -2,7 +2,7 @@
 
 *Levi's Fedora workstation (ThinkPad P1 Gen 4i) and the automation built around it. A living document: updated whenever something is added or changed.*
 
-**Last updated:** 2026-11-25 · **OS:** Fedora 45 Workstation · **Overseer:** `watcher` · **AI operator:** Claude Code (guarded)
+**Last updated:** 2026-11-30 · **OS:** Fedora 45 Workstation · **Overseer:** `watcher` · **AI operator:** Claude Code (guarded)
 
 ---
 
@@ -21,6 +21,7 @@ flowchart LR
         S["📸 snapshots<br/>btrfs / snapper"]
         DH["🩺 disk-health"]
         G["🛡 claude-guard<br/>audits + blocks Claude"]
+        IW["🧭 intent watcher<br/>who did what · alerts · lockdown"]
         DM["☠ deadman agent<br/>lock · locate · wipe"]
         R["🔐 remote<br/>SSH + mosh"]
         C["🤖 Claude Code"]
@@ -45,7 +46,9 @@ flowchart LR
     D --> GH
     W --> N & S & DH & DM & MB & D
     G -. "every Claude action" .-> C
-    N & DH & DM & G & W --> A --> MAIL
+    G -- "verdicts" --> IW
+    N & DH & DM & W --> A --> MAIL
+    IW -- "malicious / root only" --> MAIL
 ```
 
 ---
@@ -83,6 +86,8 @@ gantt
 | Sun 12:00 | **backup-verify** | root: real restores from Drive (system + movies), compared with the live files → verify.json |
 | Sun 12:30 | **tests** | full end-to-end test suite (reads the restore results) |
 | Sun 13:00 | **report** | weekly summary email |
+| Sun 14:00 | **install-smoke** | throwaway Fedora VM installs the current guard / watcher / backup sources (no secrets) and runs every selftest, then deletes itself (~1 min) |
+| always | **intent-watcher** | root service: guard log + kernel audit → attribution, file history, alerts (malicious / root-not-Levi only), lockdown |
 
 ---
 
@@ -119,22 +124,27 @@ Claude Code operates this machine, from the desk or from the phone. It is useful
 flowchart LR
     C["🤖 Claude action"] --> AM{"Auto mode<br/>judges context"}
     AM -- risky --> ASK1["asks Levi"]
-    AM -- ok --> GU{"🛡 claude-guard<br/>root-owned hook"}
+    AM -- ok --> GU{"🛡 claude-guard v2<br/>parses the command,<br/>resolves every file it touches"}
     GU -- "git · secrets · tamper · wipe" --> BLOCK["✘ blocked"]
-    GU -- "browser · send data · stop jobs · firewall" --> ASK2["? asks Levi"]
-    BLOCK -- "serious only:<br/>tamper · deadman · secret · destroy" --> NOTE["🔔 desktop + 📧 email"]
+    GU -- "root-run sources · startup/PATH · alerts config<br/>data leaving · downloaded/obfuscated code" --> ASK2["? asks Levi<br/>(once per folder per session)"]
     GU -- else --> RUN["✔ runs"]
     GU --> LOG[("journal<br/>claude-audit")]
-    LOG --> WC["watcher claude"]
+    LOG --> IW{"🧭 intent watcher (root)<br/>+ kernel audit: what REALLY happened,<br/>by Claude / Levi / background"}
+    IW -- "malicious or root-not-Levi" --> NOTE["🔔 desktop + 📧 email"]
+    IW -- "critical + Claude" --> LOCK["🔒 lockdown:<br/>Claude read-only"]
+    IW --> CON["guard (console)"]
 ```
 
-- **Managed settings** (`/etc/claude-code/managed-settings.json`, root): the guard hook plus `allowManagedHooksOnly`. Nothing can override it.
-- **claude-guard** (`/usr/local/bin/claude-guard`, root): 50 self-tested decisions. It fails closed.
-- **Notifications:** desktop + email only for serious blocks (tamper, deadman, secrets, disk destruction, guard errors). Routine blocks/asks (git, network, config edits) go to the journal only.
+- **Managed settings** (`/etc/claude-code/managed-settings.json`, root): guard hooks (SessionStart, PreToolUse, PostToolUse) + `allowManagedHooksOnly` + bypass-permissions mode disabled + Drive share/trash denied, connector writes asked.
+- **claude-guard v2** (`/usr/local/bin/claude-guard`, root, since 2026-11-30): parses each command like bash (quotes, `$'…'`, variables set earlier in the command, `cd`, globs against the disk, `{a,b}`, `$(…)`, here-docs, pipes, ~40 wrappers such as `sudo`/`env -S`/`su -c`/`find -exec`/`busybox`), works out the files each command reads and writes (symlinks resolved), and opens fresh scripts before they run (write-then-run, `echo … | sh`, `python3 -c`). 151 self-tested decisions, replayed against 2,700 real past tool calls. Fails closed.
+- **Session approvals:** after Levi approves a write in a low-risk folder (`~/.local/bin`, a tool's `~/.config/<tool>`, a skill), the rest of that session's writes there pass (logged). Never for names that shadow a system program, shell startup files, `~/.ssh`, Claude's settings or the guard itself. Grants are written by the intent watcher (root) only.
+- **Intent watcher** (`intent`, root service `intent-watcher`, since 2026-11-30): combines the guard's log with **kernel audit** (every program started in Levi's session, reads of secrets, writes to startup/PATH/root files) and sudo/polkit/sshd logs, and attributes each to **Claude**, **Levi** (a terminal) or **background**. It emails/pops up **only** for (1) something malicious — a guard bypass confirmed by the kernel, reverse shell / miner / security tooling off / PATH shadowing of `sudo`, or Claude repeatedly probing blocked actions — or (2) something getting **root that isn't Levi**. Critical + Claude-caused → **lockdown** (guard refuses every non-read tool until `guard unlock`). Max 3 emails/hour, same alert once per 6 h, one evening digest (19:00) only when something mattered. Watched-job failures also go to that digest instead of an immediate email ("fix before tonight's nightly", marked OK-again / STILL FAILING); without the watcher they email immediately. Its email login is a root-only copy, so nothing running as `levi` can silence it.
+- **`guard`** (alias `intent`; no sudo to look) — the one command for the whole Claude guard system: bare `guard` = interactive console (status chips, single-key screens); `guard status`, `guard claude [24h|<session>]` (what Claude did: tools, files changed, commands, approvals, blocks, risk flags), `guard me`, `guard alerts`, `guard explain <#>`, `guard watch` (live), **`guard changes` / `guard history <file>` / `guard diff <#>`** (every version of every sensitive file — root-run sources, `~/.local/bin`, shell startup, user units, Claude settings/skills, alert config, ssh config — with who changed it and when; secrets/binaries never stored). Levi-only (sudo): `guard unlock|lock|ack|pause|resume`.
+- **How a sensitive change stays in check:** Claude edits (guard asks once per folder per session for root-run sources) → kernel audit attributes the write → the watcher matches it to the guard's record and saves the version + diff → before any `sudo …/install.sh`, Levi runs `guard changes` → the install itself is seen as Levi (his terminal). If the write had *no* matching guard decision, or a secret was read, or root appeared in Claude's tree → alert + lockdown. Nightly `dots` commits keep the git history; the watcher's history adds who/when between commits.
 - **No root-equivalent groups:** Docker is rootless (the `docker` group was passwordless root and bypassed all of the above). Test `no-root-equivalent-access` enforces it.
-- **Audit log:** the system journal, tag `claude-audit`. Claude can read it but can't edit it.
-- **Pause:** only Levi, with sudo in a real terminal (`watcher guard pause`). Logging continues and the pause expires on its own.
-- **Tests** check nightly that the guard is installed, root-owned, unmodified, deciding correctly and actually logging.
+- **Audit log:** the system journal, tag `claude-audit`, plus `/var/lib/intent-watcher/events.db`. Claude can read both but can't edit them.
+- **Pause:** only Levi, with sudo in a real terminal (`watcher guard pause`). Logging continues and the pause expires on its own. Lockdown overrides pause.
+- **Tests** check nightly that the guard and the intent watcher are installed, root-owned, unmodified, deciding correctly, logging, and fed by kernel audit.
 
 ---
 
@@ -179,8 +189,9 @@ sequenceDiagram
 | Movie list | `movielist` | (script) | `~/.local/bin` | movielist |
 | Config history | `dots` · `/dots` | `dots/` | bare repo `~/.dotfiles` → GitHub | dots |
 | Restore | `system-restore` | `backup/system-restore` | (fresh system) | (none) |
-| Rehearsal | `rehearsal` | (script) | libvirt VM in Boxes | (none) |
+| Rehearsal | `rehearsal` (+ `rehearsal smoke`) | (script) | libvirt VMs: `restore-rehearsal` (manual, real data) · `install-smoke` (weekly, throwaway, no secrets) | install-smoke |
 | Claude guard | `watcher claude` · `watcher guard` | `claude-guard/` | `/usr/local/bin/claude-guard` | (tests) |
+| Claude guard console + watcher | `guard` (alias `intent`) · `/guard` | `intent-watcher/` | `/usr/local/bin/intent`, `intent-watcher.service`, audit rules `/etc/audit/rules.d/80-intent-watcher.rules` | intent-watcher |
 | Remote access | `remote` · `watcher remote` | `remote/` | sshd drop-in, Tailscale, firewalld `tailnet` | (tests) |
 | Remote wipe | `deadman` · `/deadman` | `deadman/` | `/usr/local/bin/deadman-agent` | deadman |
 | Alerts | `watcher alerts [test\|setup]` | `watcher/alerts.conf` | `/usr/local/bin/watcher-alert` (Gmail SMTP, separate alerts account) | (all) |
@@ -189,7 +200,7 @@ sequenceDiagram
 | DVD tools | `ripit` · `ripdvd` · `burnit` · `mkdvdiso` · `/ripit` · `/burnit` | (scripts) | `~/.local/bin` | (none) |
 | Terminal | `ll` · `cat` (bat) · `h` · `tailf` | `~/.bashrc.d/` | (shell) | (none) |
 
-**Every watched job:** nightly · backup · update · verify · disk-health · movielist · movies-backup · backup-verify · snapshots-hourly · snapshots-cleanup · tests · report · dots · deadman
+**Every watched job:** nightly · backup · update · verify · disk-health · movielist · movies-backup · backup-verify · snapshots-hourly · snapshots-cleanup · tests · report · dots · deadman · intent-watcher · install-smoke
 
 ---
 
@@ -202,7 +213,7 @@ sequenceDiagram
 | Configs + scripts | `~/.config`, `~/.local/bin` | GitHub (dots) · Drive · snapshots |
 | Backup credentials (restic password, Drive login) | **`/etc/backup`, root 700 only** (every restic job runs as root, since 2026-11-27) | password manager (off-device) |
 | Other secrets (GitHub login, SSH keys, alert app password) | 600 files, never in git, guard-blocked for Claude | password manager (off-device) |
-| Claude activity | system journal | (n/a) |
+| Claude activity | system journal · `/var/lib/intent-watcher/events.db` (root, 90 days) | (n/a) |
 | Docker images + volumes | `~/.local/share/docker` (rootless) | **not backed up**: images rebuild; export volumes to `~/docker-export` before a reinstall |
 
 ---
@@ -212,7 +223,13 @@ sequenceDiagram
 - [x] **Email alerts, option 2:** a separate alerts Gmail, sent over SMTP with curl (ntfy no longer forwards email anonymously)
 - [x] **Encrypted reinstall** (2026-11-27) using `system-restore`: LUKS on, everything restored
 - [ ] **deadman:** re-pair the phone after the reinstall, then test the chain (wipe is now a real crypto-erase)
-- [ ] **Sandbox mode** for Claude Code (OS-level limits on top of the guard)
+- [x] **Guard hardening** (2026-11-30): guard v2 (shell parsing + file resolution + script inspection) and the root intent watcher (kernel audit, attribution, alert policy, lockdown)
+- [ ] **Sandbox mode** for Claude Code per coding project (OS-level limits on top of the guard)
+- [x] **Weekly installer smoke test** (2026-11-30) + **rehearsal freshness** in `watcher check` (root-run files changed since the last passing full rehearsal; `rehearsal report` records a pass)
+- [ ] **watcher/install.sh**: the polkit step's `grep … | xargs` aborts under `pipefail` when no snapper drop-ins exist (found by the smoke test; harmless in the real restore order — fix after a rehearsal)
+- [ ] **Intent watcher in `system-restore`** once it has run cleanly for a while (one line in the installers list; until then reinstall it by hand after a restore)
+- [ ] **Root-owned sources** for everything sudo installs (changes the reinstall process, so after a rehearsal)
+- [ ] **Intent watcher AI triage** (optional): batch flagged events to a small model for an intent summary — can only raise severity, never lower it
 - [ ] **Development framework / suite** *(future)*
 
 ---
@@ -224,3 +241,4 @@ sequenceDiagram
 | 2026-11-24 | Terminal colors, Zed tweaks · restic → Google Drive backup · NVIDIA-safe nightly update · Flatpaks → RPMs · VS Code, Déjà Dup, Proton VPN removed · `watcher` overseer · btrfs snapshots · disk-health · test suite · pause · nightly verify + fixer · `watcher commands` · dots/GitHub · tight firewall zone · Claude guard |
 | 2026-11-25 | Movie backup to Drive (150 GiB) · `system-restore` + VM rehearsal (passed) · guard pause · phone access (Tailscale, `ssh system`, Claude in tmux) · `deadman` remote lock/locate/wipe · central email alerts · `/dots` · this document · deadman away-from-home alert (router-MAC trust) · guard notifies on serious blocks only · rootless Docker (closed a root-equivalent `docker` group) · alerts via a separate Gmail over SMTP · `system-restore` phases `deadman` + `docker` and a "Before wiping" checklist · public showcase repo |
 | 2026-11-27 | **Encrypted reinstall** (LUKS) and full restore with `system-restore` (15 phases incl. new `nvidia`, `deadman`, `docker`) · NVIDIA 620 built for every kernel before reboot · restore fixes (dconf locked keys, failed phases shown ✘, zstd version pin, kmod packages) · Bootstrap section in RESTORE.md · new `identity` phase: a reinstall keeps machine-id, SSH host keys, Tailscale node and deadman pairing, so the phone needs no changes · deadman-wipe test procedure · backups moved to a separate system Google account (server-side copy, verified), personal account holds no backups or laptop login |
+| 2026-11-30 | **Guard hardening.** claude-guard v2: parses commands like bash and resolves the files they touch (closes write-then-run, quoting/variable/glob/symlink tricks, guard-source and installer edits through Bash, PATH/startup writes, alert silencing, Claude settings edits, GET-query exfiltration, root password popups via `pkexec`/`sudo -A`), session approvals, no more false "tamper" alerts on reads · **intent watcher**: root service + kernel audit, attributes actions to Claude/Levi/background, alerts only on malicious or root-not-Levi, Claude lockdown, `intent` console + `/intent` skill · managed settings: PostToolUse hook, bypass mode disabled, Drive share/trash denied · `guard` console (alias `intent`) with attributed file history · interactive `watcher` hub + views for backup/snapshots/update/deadman/remote (shared `tui.py`), phone login shows `watcher brief` · job failures → 19:00 digest · weekly installer smoke test (throwaway VM) + rehearsal freshness check |

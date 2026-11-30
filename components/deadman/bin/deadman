@@ -14,6 +14,9 @@ set -uo pipefail
 B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; D=$'\e[2m'; N=$'\e[0m'
 AGENT=/usr/local/bin/deadman-agent; STATUS=/var/lib/deadman/status.json
 need_tty() { [ -t 0 ] && [ -t 1 ] || { echo "Run this yourself in a terminal (needs sudo)."; exit 1; }; }
+# interactive view: bare `deadman` in a terminal, or `deadman ui` (plain output everywhere else; TUI=0 forces plain)
+APP="$HOME/.local/lib/levi/apps.py"
+if [ -f "$APP" ] && { [ "${1:-}" = ui ] || { [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ "${TUI:-1}" != 0 ]; }; }; then exec python3 -I "$APP" deadman; fi
 
 case "${1:-status}" in
     status)

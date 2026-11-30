@@ -34,7 +34,7 @@ Type the values when asked; nothing to replace in the commands.
 sudo dnf install -y restic rclone jq && sudo install -d -m 700 /etc/backup /var/cache/restic
 read -rp 'client ID: ' CID; read -rsp 'client secret: ' CSEC; echo
 rclone authorize drive "$CID" "$CSEC" --auth-no-open-browser     # open the printed link, sign in as the SYSTEM account
-read -rp 'paste the {"access_token"...} line it printed: ' TOK
+read -rp 'paste the one-line {...} token it printed: ' TOK
 sudo rclone --config /etc/backup/rclone.conf config create gdrive drive scope=drive client_id "$CID" client_secret "$CSEC" token "$TOK"
 unset CSEC TOK; sudo rclone --config /etc/backup/rclone.conf lsd gdrive:fedora-backup          # lists: restic, movies
 read -rsp 'backup password: ' P; echo; printf '%s' "$P" | sudo sh -c 'umask 077; cat > /etc/backup/restic-password'; unset P

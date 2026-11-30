@@ -26,6 +26,7 @@ follow() {   # follow <unit> <title>: start a root job (polkit allows it without
 needs_sudo() { [ -t 0 ] || { echo "This needs sudo in your own terminal (the backup credentials are root-only)."; exit 1; }; }
 
 case "${1:-now}" in
+    ui|menu) exec python3 -I "$HOME/.local/lib/levi/apps.py" backup ;;     # interactive view (bare `backup` still RUNS one)
     now|run) follow "$UNIT" "Starting backup"; exit $? ;;
     verify)  follow backup-verify.service "Verifying: real restores from Drive"; exit $? ;;
     status)

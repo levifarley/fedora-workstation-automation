@@ -1,0 +1,13 @@
+[Unit]
+Description=Weekly installer smoke test: a fresh throwaway Fedora VM installs the current guard / watcher / backup sources (no secrets) and runs every selftest
+X-Watcher-Name=install-smoke
+X-Watcher-State=~/.local/state/rehearsal/smoke.txt
+X-Watcher-MaxAge=8d
+OnFailure=watcher-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/local/bin/watcher-gate install-smoke
+ExecStart=%h/.local/bin/rehearsal smoke
+TimeoutStartSec=45min
+Nice=10

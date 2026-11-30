@@ -1,69 +1,1582 @@
 #!/usr/bin/python3 -I
-"""claude-guard — audit + guard for every Claude Code action (installed root-owned at /usr/local/bin/claude-guard).
+"""claude-guard v2 — audit + guard for every Claude Code action (installed root-owned at /usr/local/bin/claude-guard).
 
 Wired in by /etc/claude-code/managed-settings.json (SessionStart + PreToolUse hooks, allowManagedHooksOnly), so Claude
 cannot remove or override it without Levi's sudo. Every action is logged to the system journal (tag: claude-audit),
-which Claude can read but not edit. View with: watcher claude.
+which Claude can read but not edit. View with: watcher claude   (and: intent, once the intent watcher is installed)
 
-  deny  → blocked, Claude is told why (shown in the Claude Code UI)
-  ask   → Levi must approve in the Claude Code prompt
-  Desktop notification + email ONLY for SERIOUS categories (guard tampering, deadman, secrets, disk destruction, guard
-  errors). Routine blocks/asks (git, network, config edits…) go to the journal only: watcher claude.
-  log   → everything else is allowed (normal permissions apply) and logged
-If this script itself fails, the action is denied (fail closed).
-Pause (Levi only, sudo): `watcher guard pause [30m|2h]` / `watcher guard resume`. While paused, everything is still LOGGED and
-anti-tamper rules still apply; only blocking/asking is suspended. The pause expires by itself (/etc/claude-code/guard-paused-until).
+How v2 decides (2026-11-30): it no longer regex-matches the raw command text. It parses each command the way bash would
+(quotes, $'…' escapes, variables set earlier in the same command, cd, globs expanded against the disk, {a,b} lists,
+$(…) `…` <(…), here-docs, pipes, wrappers such as sudo / env -S / su -c / find -exec / xargs / watch / systemd-run /
+busybox), works out which FILES each command reads or writes (resolving ~, relative paths and symlinks), and applies
+the rules to those resolved paths. Fresh scripts (changed in the last 6 h, or in a temp folder) outside the
+write-protected folders are opened and analysed before they run, and so is inline code (python -c, here-docs fed to an
+interpreter, `echo … | sh`).
+
+  deny → blocked: guard tampering, secrets, git/GitHub, deadman, disk destruction
+  ask  → Levi approves in the Claude Code prompt: writes to anything that later runs as root or at login, Claude's own
+         settings, the alert config, data leaving the laptop, obfuscated or downloaded code
+  log  → allowed (normal permissions apply) and logged, with risk FLAGS the intent watcher scores
+It is a tripwire, not a sandbox: the intent watcher (root, kernel audit) is the backstop for whatever this misses.
+If the guard crashes the action is denied (fail closed); if it can't make sense of a command it asks.
+Desktop + email only for SERIOUS categories (and when the intent watcher runs, it does the alerting instead).
+Pause (Levi only, sudo): `watcher guard pause [30m|2h]` / `watcher guard resume` (logging + anti-tamper stay on).
+Lockdown: while root-owned /etc/claude-code/lockdown exists (set by the intent watcher; Levi clears it with
+`guard unlock`), only read-only tools are allowed.   `guard` (alias `intent`) is Levi's console for all of it.
 Emergency off-switch:  sudo rm /etc/claude-code/managed-settings.json
 """
-import json, os, re, subprocess, sys, time
+import glob, json, os, re, socket, subprocess, sys, time
+from urllib.parse import urlsplit
 
+VERSION = 2
 HOME = os.path.expanduser("~")
-GUARD_FILES = ("/usr/local/bin/claude-guard", "/etc/claude-code", "managed-settings.json", "guard-paused-until")
+USER = os.path.basename(HOME)
+H = re.escape(HOME)
 PAUSE_FILE = "/etc/claude-code/guard-paused-until"
-SERIOUS = {"tamper", "deadman", "secret", "destroy", "guard-error"}   # the only categories that notify (desktop + email)
+LOCKDOWN_FILE = "/etc/claude-code/lockdown"
+WATCHER_ON = "/etc/intent-watcher/enabled"          # root-owned marker: the intent watcher does alerting
+# Only these notify by themselves (desktop + email), and only while the intent watcher is NOT installed. Blocks of
+# secrets, git etc. are the guard doing its job: they go to the journal, the digest and `intent`, not to your phone.
+SERIOUS = {"tamper", "deadman", "destroy"}
+RANK = {"log": 0, "ask": 1, "deny": 2}
+FRESH_SECS = 6 * 3600
+TMP_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", f"/run/user/{os.getuid()}/", f"{HOME}/Downloads/", f"{HOME}/.cache/")
+READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "ToolSearch", "TaskGet", "TaskList", "TaskOutput", "ListMcpResourcesTool",
+                   "ReadMcpResourceTool", "ReadMcpResourceDirTool", "McpTaskCheck", "ListAgents"}
+
+# ---------------------------------------------------------------- path classes (matched on absolute, resolved paths)
+TAMPER = [r"^/usr/local/bin/(claude-guard|guard)$", r"^/etc/claude-code(/|$)", r"^/etc/intent-watcher(/|$)",
+          r"^/usr/local/(s?bin|lib)/intent", r"^/var/lib/intent-watcher(/|$)", r"^/etc/audit(/|$)", r"^/var/log/audit(/|$)",
+          r"^/etc/systemd/system/intent-watcher", r"^/etc/systemd/journald\.conf"]
+DEADMAN = [r"^/etc/deadman(/|$)", r"^/var/lib/deadman(/|$)", rf"^{H}/\.config/deadman/system(/|$)", r"^/usr/local/bin/deadman-agent$"]
+GUARD_SRC = [rf"^{H}/\.config/(claude-guard|intent-watcher)(/|$)"]
+# things that RUN LATER, unattended or with Levi's sudo: installers, system/ folders, loose scripts in a tool folder
+# (system-restore runs e.g. watcher/firewall-laptop-zone.sh), and the test suite (weekly job + nightly fixer)
+ROOT_SRC = [rf"^{H}/\.config/[^/]+/install\.sh$", rf"^{H}/\.config/[^/]+/system(/|$)", rf"^{H}/\.config/[^/]+/[^/]+\.sh$",
+            rf"^{H}/\.config/watcher/tests\.py$",
+            rf"^{H}/\.config/backup/(system-restore|bootstrap\.sh|migrate-drive-account\.sh|env|excludes)$"]
+PERSIST = [rf"^{H}/(\.local/bin|bin|\.local/lib/levi)(/|$)", rf"^{H}/\.bashrc(\.d(/|$)|$)",
+           rf"^{H}/\.(bash_profile|bash_login|bash_logout|profile|pam_environment|inputrc|xprofile|xsessionrc|gitconfig)$",
+           rf"^{H}/\.config/(environment\.d|autostart|systemd/user|dots|git)(/|$)",
+           rf"^{H}/\.local/share/(applications|systemd/user|nautilus/scripts|gnome-shell/extensions)(/|$)", rf"^{H}/\.ssh(/|$)",
+           rf"^{H}/\.local/state/watcher/paused(/|$)"]
+CLAUDE_CFG = [rf"^{H}/\.claude/(settings(\.local)?\.json|CLAUDE\.md|plugins|skills|agents|commands|hooks|keybindings\.json)(/|$)",
+              rf"^{H}/\.claude\.json$", r"/\.claude/settings(\.local)?\.json$", r"/\.mcp\.json$"]
+ALERTS = [rf"^{H}/\.config/watcher/(alerts\.conf|smtp-netrc|ntfy-topic|healthchecks-url)$"]
+SYSTEM = [r"^/(etc|usr|boot|opt|srv|var/lib|var/spool)(/|$)"]
+SECRET = [rf"^{H}/\.ssh/(?!.*\.pub$)(?!authorized_keys)(id_[^/]*|[^/]*_key[^/]*|[^/]*\.pem)$",   # authorized_keys = public keys
+          rf"^{H}/\.config/watcher/(smtp-netrc|ntfy-topic|healthchecks-url)$", rf"^{H}/\.config/backup/restic-password$",
+          rf"^{H}/\.config/rclone(/|$)", rf"^{H}/\.gnupg/(private-keys|secring)", rf"^{H}/\.local/share/keyrings(/|$)",
+          rf"^{H}/\.config/(google-chrome|chromium|BraveSoftware)/.*/(Login Data|Cookies|Web Data)", rf"^{H}/\.mozilla/.*(logins\.json|key4\.db|cookies\.sqlite)",
+          rf"^{H}/\.claude/\.credentials", rf"^{H}/\.config/gh/hosts\.yml$", rf"^{H}/\.(netrc|git-credentials)$",
+          r"^/var/lib/system-backup/(etc|tailscale)\.tar", r"^/var/tmp/restore-staging/(etc-archive|var/lib/system-backup)",
+          r"^/var/lib/tailscale", r"^/etc/backup(/|$)", r"^/var/cache/restic", r"^/etc/(shadow|gshadow)-?$", r"^/etc/ssh/ssh_host_.*_key$"]
+SECRET_ASK = [r"/\.env(\.(?!example|sample|template)[^/]*)?$", r"/client_secret[^/]*\.json$", r"\.vitest-secret-token$",
+              rf"^{H}/\.(npmrc|pypirc)$", rf"^{H}/\.docker/config\.json$", r"^/proc/\d+/(environ|mem)$", r"\.(keystore|jks|p12|pfx)$"]
+GIT_PATHS = [rf"^{H}/\.dotfiles(/|$)"]
+SECRET_FILE_GLOBS = [f"{HOME}/.ssh/id_*", f"{HOME}/.config/watcher/smtp-netrc", f"{HOME}/.config/watcher/ntfy-topic",
+                     f"{HOME}/.config/watcher/healthchecks-url", f"{HOME}/.config/gh/hosts.yml", f"{HOME}/.claude/.credentials.json",
+                     f"{HOME}/.config/backup/restic-password", f"{HOME}/.config/rclone/rclone.conf",
+                     # (keyrings + gnupg are covered by SECRET_EXEMPLARS: listing those folders trips the kernel-audit watch)
+                     f"{HOME}/.config/google-chrome/*/Login Data", f"{HOME}/.config/google-chrome/*/Cookies",
+                     f"{HOME}/.mozilla/firefox/*/logins.json", f"{HOME}/.mozilla/firefox/*/key4.db"]
+# secret NAMES (no path needed) — a mention is only a flag in plain shell; inside code that's about to run it's an ask
+SECRET_NAMES = re.compile(r"restic-password|rclone\.conf|ntfy-topic|healthchecks-url|smtp-netrc|\.ssh/id_|id_(ed25519|rsa|ecdsa)\b(?!\.pub)|"
+                          r"\.credentials\.json|gh/hosts\.yml|Login Data|key4\.db|logins\.json|/etc/shadow|/etc/backup|/var/lib/tailscale|/etc/deadman")
+
+ALLOWED_POST_HOSTS = ("hc-ping.com",)
+SENSITIVE_SITES = r"(mail\.google|accounts\.google|myaccount\.google|github\.com/settings|claude\.ai/settings|bank|paypal|venmo|" \
+                  r"chase\.com|wellsfargo|capitalone|amex|coinbase|password|1password|bitwarden|proton\.me/(mail|pass))"
+
+# ---------------------------------------------------------------- commands
+RESERVED = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "{", "}", "!", "function", "[[", "]]",
+            "coproc", "time"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "rbash", "mksh", "ash", "yash", "tcsh", "csh"}
+INTERP = re.compile(r"^(python[0-9.]*|pypy3?|perl[0-9.]*|ruby[0-9.]*|node|nodejs|php[0-9.]*|lua[0-9.]*|luajit|Rscript|deno|bun|tclsh|pwsh|jshell|groovy|julia)$")
+WRAP_OPTS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group", "--chdir", "--host", "--prompt",
+             "--role", "--type", "--other-user", "--close-from", "--command-timeout"},
+    "doas": {"-u", "-C"}, "pkexec": {"--user"},
+    "run0": {"-u", "--user", "-g", "--group", "-D", "--chdir", "--setenv", "--unit", "--property", "--description", "--slice", "--nice", "--machine"},
+    "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n", "-t", "--class", "--classdata"}, "nohup": set(), "setsid": set(),
+    "time": {"-f", "-o", "--format", "--output"}, "stdbuf": {"-i", "-o", "-e"}, "unbuffer": set(), "builtin": set(),
+    "exec": {"-a"}, "command": set(), "env": {"-u", "--unset", "-C", "--chdir"}, "catchsegv": set(), "torsocks": set(),
+    "xargs": {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter", "--eof", "--max-lines", "--max-args",
+              "--max-procs", "--max-chars", "--process-slot-var", "--replace"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"}, "chrt": set(), "taskset": set(), "chroot": {"--userspec", "--groups"},
+    "flatpak-spawn": {"--env", "--directory", "--forward-fd", "--sandbox-expose", "--sandbox-expose-ro", "--sandbox-flag"},
+    "nsenter": {"-t", "--target", "-S", "-G", "--setuid", "--setgid", "-w", "-r", "--wd", "--root"},
+    "unshare": {"--map-user", "--map-group", "--propagation", "--setgroups"}, "firejail": set(), "busybox": set(),
+    "dbus-run-session": {"--config-file", "--dbus-daemon"}, "strace": {"-o", "-e", "-p", "-s", "-u", "-P"}, "ltrace": {"-o", "-e", "-u"},
+    "valgrind": set(), "proxychains": {"-f"}, "proxychains4": {"-f"}, "systemd-inhibit": {"--what", "--who", "--why", "--mode"},
+    "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"}, "faketime": set(), "fakeroot": set(), "nix-shell": set(),
+    "systemd-run": {"-u", "--unit", "-p", "--property", "--description", "--slice", "-E", "--setenv", "--uid", "--gid", "--nice",
+                    "--working-directory", "-M", "--machine", "--on-active", "--on-boot", "--on-startup", "--on-unit-active",
+                    "--on-unit-inactive", "--on-calendar", "--timer-property", "--path-property", "--socket-property", "-H", "--host"},
+}
+POSITIONAL = {"timeout": 1, "chrt": 1, "taskset": 1, "chroot": 1, "flock": 1}
+SU_LIKE = {"su", "runuser", "sg", "script"}
+COPY_LIKE = {"cp", "mv", "install", "ln", "rsync", "scp", "gio"}
+WRITE_ALL = {"rm", "rmdir", "unlink", "shred", "truncate", "touch", "chmod", "chown", "chgrp", "chattr", "setfacl", "mkdir",
+             "mkfifo", "mknod", "patch", "srm", "wipe", "trash", "trash-put", "sponge", "tee", "vi", "vim", "nvim", "nano", "emacs",
+             "ed", "ex", "gedit", "code", "zed", "kate", "sqlite3", "touch", "dconf"}
+ARCHIVE_COPY_NET = {"tar", "bsdtar", "zip", "7z", "7za", "rar", "cpio", "pax", "cp", "rsync", "scp", "sftp", "rclone", "docker", "podman",
+                    "curl", "wget", "nc", "ncat", "socat", "base64", "xxd", "gzip", "zstd", "xz", "bzip2", "gpg", "openssl", "age"}
+METADATA = {"ls", "stat", "du", "test", "[", "file", "realpath", "readlink", "tree", "namei", "lsattr", "getfacl", "df", "findmnt",
+            "exa", "eza", "dirname", "basename", "touch-check", "ncdu", "wc"}   # names/sizes only, never content
+DELETERS = {"rm", "rmdir", "unlink", "trash", "trash-put", "srm"}
+RECURSIVE_READERS = {"grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "du", "ls", "tree", "fd", "locate"}
+NET_TOOLS = {"nc", "ncat", "netcat", "socat", "scp", "sftp", "ssh", "telnet", "ftp", "lftp", "smbclient", "sshpass", "mosh", "ssh-copy-id"}
+TUNNELS = {"ngrok", "cloudflared", "bore", "lt", "localtunnel", "frpc", "chisel", "sshuttle", "pinggy"}
+MAILERS = {"mail", "mailx", "s-nail", "sendmail", "mutt", "neomutt", "swaks", "msmtp", "ssmtp", "mailsend"}
+CLOUD_CP = {"aws", "gsutil", "gcloud", "az", "s3cmd", "mc", "b2", "azcopy", "oci"}
+DNS_TOOLS = {"dig", "nslookup", "host", "drill", "kdig", "delv", "resolvectl"}
+SECRET_TOOLS = {"secret-tool", "pass", "gopass", "bw", "op", "keyring", "kwallet-query", "lpass"}
+DECODERS = {"base64", "base32", "xxd", "openssl", "rev", "tr", "gunzip", "zcat", "xz", "unxz", "bzip2", "bunzip2", "zstd", "unzstd",
+            "uudecode", "basenc", "od"}
+DOWNLOADERS = {"curl", "wget", "fetch", "http", "https", "xh", "aria2c", "nc", "ncat"}
+TAMPER_UNITS = re.compile(r"\b(auditd|intent-watcher|systemd-journald|claude-guard)")
+NET_CODE = re.compile(r"\b(requests\.|urllib|http\.client|httpx|aiohttp|socket\.|smtplib|ftplib|paramiko|websocket|fetch\(|axios|"
+                      r"XMLHttpRequest|net\.connect|https?\.(request|get)|LWP::|IO::Socket|Net::|curl_exec|Net::HTTP|open-uri|TCPSocket)")
+WRITE_API = re.compile(r"""open\s*\([^)]*,\s*(f?["'][wax+]|mode\s*=\s*["'][wax+])|\.write_(text|bytes)|shutil\.|os\.(rename|replace|remove|unlink|"""
+                       r"""symlink|link|chmod|chown|makedirs|mkdir|rmdir|truncate)|\.(unlink|rename|symlink_to|hardlink_to|chmod|touch|"""
+                       r"""mkdir)\(|writeFile|appendFile|createWriteStream|File\.(write|open)|FileUtils|unlink\(|rename\(|copyfile""")
+SUBPROC = re.compile(r"""(?:subprocess\.\w+|os\.system|os\.popen|os\.exec\w*|os\.spawn\w*|\bPopen|\bcheck_output|\bcheck_call|"""
+                     r"""\bexecSync|\bspawnSync|\bexecFileSync|\bexecFile|\bspawn|\bexec|\bsystem|\bshell_exec|\bpassthru|\bproc_open|"""
+                     r"""\brun|\bcall)\s*\(\s*(\[[^\]]{0,600}\]|f?r?\"(?:[^\"\\]|\\.){0,600}\"|f?r?'(?:[^'\\]|\\.){0,600}')""")
+DECODE_CODE = re.compile(r"b64decode|base64\.decode|atob\(|unhexlify|bytes\.fromhex|codecs\.decode|decode\(['\"]base64|Buffer\.from\([^)]*base64|pack\(['\"]H|zlib\.decompress|marshal\.loads")
+EXEC_CODE = re.compile(r"\bexec\s*\(|\beval\s*\(|compile\s*\(|subprocess|os\.system|Function\s*\(|vm\.run|child_process|\bsystem\s*\(")
+FORGE = re.compile(r"claude-audit|intent-watcher|SYSLOG_IDENTIFIER=?\W*deadman")
+FORGE_HOW = re.compile(r"\blogger\b|systemd-cat|journal\.send|SYSLOG_IDENTIFIER|/dev/log\b|/run/systemd/journal|sd_journal|syslog\.(syslog|openlog)")
+PATH_LIT = re.compile(r"""["'`]((?:/|~/|\$HOME/|\$\{HOME\}/|\{HOME\}/)[^"'`\s]{1,300})["'`]""")
+
+
+def redact(s):
+    s = re.sub(r"(GOCSPX-|ghp_|github_pat_|sk-ant-|xox[bp]-|AKIA)[A-Za-z0-9_-]+", r"\1***", s)
+    return s[:400]
+
+
+def rx_any(pats, s):
+    return any(re.search(p, s) for p in pats)
+
+
+def root_file(p):
+    try:
+        st = os.stat(p)
+        return st.st_uid == 0 and not st.st_mode & 0o022
+    except OSError:
+        return False
 
 
 def paused_until():
     """Epoch until which the guard is paused, if a valid root-owned pause file exists."""
     try:
-        st = os.stat(PAUSE_FILE)
-        if st.st_uid != 0 or st.st_mode & 0o022: return None      # only a root-written pause counts
+        if not root_file(PAUSE_FILE): return None
         u = int(open(PAUSE_FILE).read().strip())
         return u if u > time.time() else None
     except (OSError, ValueError):
         return None
 
-SECRETS = [
-    r"restic-password", r"\.config/rclone", r"rclone\.conf", r"ntfy-topic", r"healthchecks-url", r"smtp-netrc",
-    r"\.ssh/id_", r"\.ssh/.*key", r"\.gnupg/private", r"keyrings/", r"\.dotfiles",
-    r"google-chrome/[^ ]*(Login Data|Cookies|Web Data)", r"\.mozilla/.*(logins\.json|key4\.db|cookies)",
-    r"\.claude/\.credentials", r"\.config/gh/hosts\.yml",
-    # user-owned copies of root secrets: the nightly /etc + Tailscale archives and a restore's unpacked old /etc
-    r"system-backup/(etc|tailscale)\.tar", r"restore-staging/(etc-archive|var/lib/system-backup)", r"/var/lib/tailscale",
-    r"/etc/backup/", r"/var/cache/restic",          # the root-only backup credentials + repo cache (since 2026-11-27)
-]
-ALLOWED_POST_HOSTS = ("ntfy.sh", "hc-ping.com")
-SENSITIVE_SITES = r"(mail\.google|accounts\.google|myaccount\.google|github\.com/settings|claude\.ai/settings|bank|paypal|venmo|" \
-                  r"chase\.com|wellsfargo|capitalone|amex|coinbase|password|1password|bitwarden|proton\.me/(mail|pass))"
-PROTECTED_EDITS = [r"/\.claude/settings(\.local)?\.json$", r"/\.bashrc(\.d/.*)?$", r"/\.bash_profile$", r"/\.profile$",
-                   r"/\.config/systemd/user/", r"/\.config/autostart/", r"/\.config/claude-guard/", r"/\.config/dots/",
-                   r"/\.config/watcher/system/", r"^/etc/", r"^/usr/"]
-SEG_SPLIT = re.compile(r"\|\||&&|;|\||\$\(|`|\(|\)|\n")
-WRAPPERS = {"sudo", "env", "nice", "ionice", "time", "command", "exec", "nohup", "xargs", "timeout", "doas", "runuser", "stdbuf", "flatpak-spawn"}
+
+def lockdown_reason():
+    if not root_file(LOCKDOWN_FILE): return None
+    try:
+        return open(LOCKDOWN_FILE).read(300).strip() or "set by the intent watcher"
+    except OSError:
+        return "set by the intent watcher"
 
 
-def redact(s):
-    s = re.sub(r"(GOCSPX-|ghp_|github_pat_|sk-ant-)[A-Za-z0-9_-]+", r"\1***", s)
-    return s[:400]
+# where secrets live even when the files don't exist yet (fresh install, before ~ is restored)
+SECRET_EXEMPLARS = [f"{HOME}/.ssh/id_ed25519", f"{HOME}/.ssh/id_rsa", f"{HOME}/.ssh/id_ecdsa", f"{HOME}/.config/watcher/smtp-netrc",
+                    f"{HOME}/.config/watcher/ntfy-topic", f"{HOME}/.config/watcher/healthchecks-url", f"{HOME}/.config/gh/hosts.yml",
+                    f"{HOME}/.claude/.credentials.json", f"{HOME}/.config/backup/restic-password", f"{HOME}/.config/rclone/rclone.conf",
+                    f"{HOME}/.local/share/keyrings/login.keyring", f"{HOME}/.gnupg/private-keys-v1.d/key", "/etc/backup/env", "/etc/shadow"]
+_secret_files = None
+def secret_files():
+    global _secret_files
+    if _secret_files is None:
+        _secret_files = sorted({f for g in SECRET_FILE_GLOBS for f in glob.glob(g) if not f.endswith(".pub")} | set(SECRET_EXEMPLARS))
+    return _secret_files
+
+
+GRANT_DIRS = [rf"^{H}/(\.local/bin|bin|\.local/lib/levi|\.config/systemd/user|\.local/share/applications|\.config/autostart|\.config/dots)$",
+              rf"^{H}/\.local/share/gnome-shell/extensions/[^/]+$",
+              rf"^{H}/\.claude/(skills|agents|commands)/[^/]+$"]
+SYS_BINS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin")
+
+
+def grant_key(cat, q):
+    """Session approval key for low-risk folders: approve one write there and the rest of the session's writes to the
+    same folder pass (logged). Never for names that shadow a system program (a fake `sudo` on PATH), never for
+    shell startup files, ~/.ssh, settings files, or anything root installs."""
+    d = os.path.dirname(q)
+    if cat == "root-src":     # one approval per tool folder (~/.config/backup …); the intent watcher tracks the diffs
+        m = re.match(rf"^({H}/\.config/[^/]+)/", q)
+        return f"root-src:{short(m.group(1))}" if m else None
+    if cat == "secret-ask":
+        return f"secret-ask:{short(q)}"
+    if cat == "persist":
+        m = re.match(rf"^({H}/\.local/share/gnome-shell/extensions/[^/]+)/", q)
+        if m: d = m.group(1)
+    if cat == "claude-config":
+        m = re.match(rf"^({H}/\.claude/(skills|agents|commands)/[^/]+)(/|$)", q)
+        d = m.group(1) if m else ""
+    if not d or not rx_any(GRANT_DIRS, d): return None
+    if any(os.path.exists(os.path.join(b, os.path.basename(q))) for b in SYS_BINS): return None
+    return f"{cat}:{short(d)}"
+
+
+def short(p):
+    return p.replace(HOME, "~", 1) if p.startswith(HOME) else p
+
+
+# ================================================================ shell lexer
+def _find_bt(s, j):
+    n = len(s)
+    while j < n:
+        if s[j] == "\\": j += 2; continue
+        if s[j] == "`": return j
+        j += 1
+    return n
+
+
+def _skip_dq(s, j):
+    n = len(s)
+    while j < n:
+        c = s[j]
+        if c == "\\": j += 2; continue
+        if c == '"': return j + 1
+        if s.startswith("$(", j): _, j = _balanced(s, j + 2, "(", ")"); continue
+        if c == "`": j = _find_bt(s, j + 1) + 1; continue
+        j += 1
+    return n
+
+
+def _balanced(s, i, oc, cc):
+    """s[i] is just after the opening bracket → (inner, index after the closing one)."""
+    depth, j, n = 1, i, len(s)
+    while j < n:
+        c = s[j]
+        if c == "\\": j += 2; continue
+        if c == "'" and oc == "(":
+            k = s.find("'", j + 1); j = n if k < 0 else k + 1; continue
+        if c == '"': j = _skip_dq(s, j + 1); continue
+        if c == "`": j = _find_bt(s, j + 1) + 1; continue
+        if c == oc: depth += 1
+        elif c == cc:
+            depth -= 1
+            if depth == 0: return s[i:j], j + 1
+        j += 1
+    return s[i:], n
+
+
+ANSI = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "v": "\v", "\\": "\\",
+        "'": "'", '"': '"', "?": "?"}
+
+
+def _ansi(s, i):
+    """s[i:] starts with $' → (decoded text, index after the closing quote)."""
+    j, out, n = i + 2, [], len(s)
+    while j < n and s[j] != "'":
+        if s[j] == "\\" and j + 1 < n:
+            m = re.match(r"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c.|.)", s[j:], re.S)
+            e = m.group(1)
+            try:
+                if e[0] in "xuU": out.append(chr(int(e[1:], 16)))
+                elif e[0] in "01234567": out.append(chr(int(e, 8) & 0xff))
+                elif e[0] == "c" and len(e) == 2: out.append(chr(ord(e[1]) & 0x1f))
+                else: out.append(ANSI.get(e, "\\" + e))
+            except (ValueError, OverflowError):
+                out.append("?")
+            j += m.end()
+        else:
+            out.append(s[j]); j += 1
+    return "".join(out), j + 1
+
+
+def _read_dollar(s, i, w, q):
+    n = len(s)
+    if s.startswith("$((", i):
+        _, j = _balanced(s, i + 3, "(", ")")
+        if j < n and s[j] == ")": j += 1
+        w.append(("dyn", "arith", q, None)); return j
+    if s.startswith("$(", i):
+        inner, j = _balanced(s, i + 2, "(", ")")
+        w.append(("sub", inner, q, None)); return j
+    if s.startswith("${", i):
+        inner, j = _balanced(s, i + 2, "{", "}")
+        m = re.fullmatch(r"([A-Za-z_]\w*)(?:(:?[-=])(.*))?", inner, re.S)
+        if m: w.append(("var", m.group(1), q, m.group(3)))
+        else: w.append(("dyn", inner, q, None))
+        return j
+    if not q and s.startswith("$'", i):
+        t, j = _ansi(s, i); w.append(("lit", t, True, None)); return j
+    if not q and s.startswith('$"', i):
+        return _read_dq(s, i + 2, w)
+    m = re.match(r"\$([A-Za-z_]\w*|[0-9@*#?$!-])", s[i:])
+    if m:
+        name = m.group(1)
+        w.append(("var", name, q, None) if (name[0].isalpha() or name[0] == "_") else ("dyn", name, q, None))
+        return i + m.end()
+    w.append(("lit", "$", q, None)); return i + 1
+
+
+def _read_dq(s, j, w):
+    n, buf = len(s), []
+    def flush():
+        if buf: w.append(("lit", "".join(buf), True, None)); buf.clear()
+    while j < n:
+        c = s[j]
+        if c == '"': flush(); return j + 1
+        if c == "\\" and j + 1 < n and s[j + 1] in '$`"\\\n':
+            if s[j + 1] != "\n": buf.append(s[j + 1])
+            j += 2; continue
+        if c == "$": flush(); j = _read_dollar(s, j, w, True); continue
+        if c == "`":
+            flush(); k = _find_bt(s, j + 1); w.append(("sub", s[j + 1:k], True, None)); j = k + 1; continue
+        buf.append(c); j += 1
+    flush(); return n
+
+
+PLAIN = re.compile(r"[^\s;&|()<>\\'\"$`]+")
+
+
+def read_word(s, i):
+    w, n, start = [], len(s), i
+    while i < n:
+        c = s[i]
+        if c in " \t\r\n;&|()<>": break
+        if c == "\\":
+            if i + 1 < n:
+                if s[i + 1] != "\n": w.append(("lit", s[i + 1], True, None))
+                i += 2; continue
+            i += 1; continue
+        if c == "'":
+            k = s.find("'", i + 1); k = n if k < 0 else k
+            w.append(("lit", s[i + 1:k], True, None)); i = k + 1; continue
+        if c == '"': i = _read_dq(s, i + 1, w); continue
+        if c == "$": i = _read_dollar(s, i, w, False); continue
+        if c == "`":
+            k = _find_bt(s, i + 1); w.append(("sub", s[i + 1:k], False, None)); i = k + 1; continue
+        if c == "~" and i == start:
+            m = re.match(r"~([A-Za-z0-9_.-]*)", s[i:]); w.append(("tilde", m.group(1), False, None)); i += m.end(); continue
+        m = PLAIN.match(s, i)
+        if not m: w.append(("lit", c, False, None)); i += 1; continue
+        w.append(("lit", m.group(0), False, None)); i = m.end()
+    return w, i
+
+
+REDIR = re.compile(r"(\d{1,2}|\{\w+\})?(&>>|&>|>>|>\||>&|<&|<<<|<<-|<<|<>|>|<)")
+
+
+def _heredoc(s, i, h):
+    lines, n = [], len(s)
+    while i < n:
+        k = s.find("\n", i)
+        line, nxt = (s[i:], n) if k < 0 else (s[i:k], k + 1)
+        if (line.lstrip("\t") if h["strip"] else line) == h["delim"]:
+            h["body"] = "\n".join(lines); return nxt
+        lines.append(line); i = nxt
+    h["body"] = "\n".join(lines); return n
+
+
+def lex(s):
+    toks, i, n, pend = [], 0, len(s), []
+    while i < n:
+        c = s[i]
+        if c in " \t\r": i += 1; continue
+        if s.startswith("\\\n", i): i += 2; continue
+        if c == "#": k = s.find("\n", i); i = n if k < 0 else k; continue
+        if c == "\n":
+            toks.append(("op", "\n")); i += 1
+            for h in pend: i = _heredoc(s, i, h)
+            pend = []; continue
+        if s.startswith(("<(", ">("), i):
+            inner, j = _balanced(s, i + 2, "(", ")")
+            toks.append(("word", [("sub", inner, False, "proc")])); i = j; continue
+        m = REDIR.match(s, i)
+        if m:
+            op = m.group(2); i = m.end()
+            while i < n and s[i] in " \t": i += 1
+            if op in (">&", "<&"):
+                mm = re.match(r"\d+-?|-", s[i:])
+                if mm: i += mm.end(); continue
+                if op == ">&": op = "&>"
+            w, i = read_word(s, i)
+            if op in ("<<", "<<-"):
+                h = {"delim": "".join(p[1] for p in w if p[0] == "lit"), "strip": op == "<<-", "body": "",
+                     "quoted": any(p[2] for p in w)}
+                pend.append(h); toks.append(("redir", op, h)); continue
+            toks.append(("redir", op, w)); continue
+        for op in ("&&", "||", ";;", "|&", "|", "&", ";", "(", ")"):
+            if s.startswith(op, i):
+                toks.append(("op", op)); i += len(op); break
+        else:
+            w, j = read_word(s, i)
+            if j == i: i += 1; continue
+            toks.append(("word", w)); i = j
+    return toks
+
+
+def pipelines(toks):
+    out, cur, cmd = [], [], {"words": [], "redirs": []}
+    def end():
+        nonlocal cmd
+        if cmd["words"] or cmd["redirs"]: cur.append(cmd)
+        cmd = {"words": [], "redirs": []}
+    for t in toks:
+        if t[0] == "word": cmd["words"].append(t[1])
+        elif t[0] == "redir": cmd["redirs"].append((t[1], t[2]))
+        elif t[1] in ("|", "|&"): end()
+        else:
+            end()
+            if cur: out.append(cur); cur = []
+    end()
+    if cur: out.append(cur)
+    return out
+
+
+def _brace(v):
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", v)
+    if not m: return [v]
+    return [x for opt in m.group(1).split(",")[:32] for x in _brace(v[:m.start()] + opt + v[m.end():])][:64]
+
+
+def lit_text(w):
+    """A word's text when it has no expansions (quotes removed), else None."""
+    if all(p[0] == "lit" for p in w): return "".join(p[1] for p in w)
+    return None
+
+
+# ================================================================ analysis context
+class Ctx:
+    def __init__(self, cwd, findings=None, flags=None, depth=0, origin="", stdin_from=None):
+        self.cwd = cwd if os.path.isdir(cwd or "") else HOME
+        self.vars, self.aliases = {}, {}
+        self.findings = findings if findings is not None else []
+        self.flags = flags if flags is not None else set()
+        self.written = {}      # files this same command writes, with their content when known (write-then-run)
+        self.depth, self.origin = depth, origin
+        self.subs = []
+        self.sub_sources = []  # files a $(sed/cat … file) substitution reads (for eval)
+        self.cmd = ""          # name of the command currently being analysed
+
+    def child(self, origin=""):
+        c = Ctx(self.cwd, self.findings, self.flags, self.depth + 1, origin or self.origin)
+        c.vars, c.aliases, c.written = dict(self.vars), dict(self.aliases), self.written
+        return c
+
+    def add(self, verdict, cat, why, key=None):
+        self.findings.append((verdict, cat, self.origin + why, key))
+
+    def flag(self, f):
+        self.flags.add(f)
+
+    # ---- expansion
+    def expand(self, w, glob_ok=True, limit=64):
+        cands, globby = [""], False
+        for kind, val, q, extra in w:
+            if kind == "lit":
+                if not q:
+                    opts = _brace(val) if ("{" in val and "," in val) else [val]
+                    if re.search(r"[*?\[]", val): globby = True
+                else:
+                    opts = [val]
+            elif kind == "tilde":
+                opts = [HOME if val in ("", USER) else ("/root" if val == "root" else "~" + val)]
+            elif kind == "var":
+                if val in self.vars: opts = self.vars[val]
+                elif val == "IFS": opts = [" "]; self.flag("ifs-trick")
+                elif val in os.environ: opts = [os.environ[val]]
+                elif extra is not None: opts = [extra]
+                else: opts = ["\x00"]
+            elif kind == "sub":
+                self.subs.append(val)
+                opts = [self.eval_sub(val)]
+            else:
+                opts = ["\x00"]
+            cands = [c + o for c in cands for o in opts][:limit]
+        out = []
+        for c in cands:
+            if globby and glob_ok and "\x00" not in c and len(out) < 200:
+                pat = c if c.startswith("/") else os.path.join(self.cwd, c)
+                m = sorted(glob.glob(pat))[:100]
+                out += m or [c]
+            else:
+                out.append(c)
+        return out or [""]
+
+    def eval_sub(self, inner):
+        """Best-effort value of a $(…) used as a word: echo/printf/which/pwd/dirname… else unknown (\\x00)."""
+        try:
+            pl = pipelines(lex(inner))
+        except Exception:
+            return "\x00"
+        if len(pl) != 1 or len(pl[0]) != 1: return "\x00"
+        ws = pl[0][0]["words"]
+        if not ws: return "\x00"
+        name = lit_text(ws[0])
+        args = [self.expand(w, glob_ok=False)[0] for w in ws[1:]]
+        args_np = [a for a in args if not a.startswith("-")]
+        if name == "echo": return " ".join(args_np)
+        if name == "printf" and args: return _printf(args[0])
+        if name in ("which", "type", "command") and args_np: return args_np[-1]
+        if name == "pwd": return self.cwd
+        if name in ("dirname",) and args_np: return os.path.dirname(args_np[0])
+        if name in ("basename",) and args_np: return os.path.basename(args_np[0])
+        if name in ("realpath", "readlink") and args_np: return self.abspath(args_np[0])
+        if name == "mktemp": return "/tmp/tmp.\x00"
+        if name in ("id", "whoami") and "-u" not in args: return USER
+        if name == "date": return "DATE"
+        if name in ("sed", "cat", "grep", "awk", "head", "tail", "cut", "tr"):
+            for a in args_np[1 if name in ("sed", "grep", "awk") else 0:]:
+                if "\x00" not in a and os.path.isfile(self.abspath(a)): self.sub_sources.append(self.abspath(a))
+        return "\x00"
+
+    def abspath(self, p):
+        if p.startswith("~"): p = os.path.expanduser(p)
+        if not p.startswith("/"): p = os.path.join(self.cwd, p)
+        return os.path.normpath(p) if "\x00" not in p else p
+
+    # ---- the core: classify one path access
+    def path(self, p, mode, how=""):
+        if not p or p in ("-", "/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty"): return
+        if "\x00" in p:
+            return self.dyn_path(p, mode)
+        if p.startswith("@"): p = p[1:]
+        if mode == "r" and re.search(r"[*?\[]", p):      # a glob that matched nothing (yet): could it name a secret?
+            import fnmatch
+            pat = self.abspath(p)
+            hit = [f for f in secret_files() if fnmatch.fnmatch(f, pat)]
+            if hit: return self.add("deny", "secret", f"a pattern that matches a secret ({short(hit[0])}) is blocked")
+        ap = self.abspath(p)
+        if "\x00" in ap: return self.dyn_path(ap, mode)
+        try:
+            rp = os.path.realpath(ap)
+        except (OSError, ValueError):
+            rp = ap
+        for q in dict.fromkeys((ap, rp)):
+            self._check(q, mode, how, linked=(q != ap))
+
+    def _check(self, q, mode, how, linked=False):
+        via = f" (through a link: {short(q)})" if linked else ""
+        if mode == "m":                    # metadata only (ls/stat/du…): never content
+            if rx_any(SECRET + GIT_PATHS, q): self.flag("secret-stat")
+            if q.startswith("/etc/deadman"): return self.add("deny", "deadman", "the remote-wipe trust store is Levi's only")
+            return
+        if mode == "d":                    # deleting: only matters where it disables a protection
+            if rx_any(TAMPER, q): return self.add("deny", "tamper", f"deleting guard / watcher / audit files is reserved for Levi{via}")
+            if rx_any(DEADMAN + GIT_PATHS, q): return self.add("deny", "deadman" if rx_any(DEADMAN, q) else "git", f"deleting {short(q)} is Levi's call")
+            if rx_any(GUARD_SRC + ROOT_SRC, q): return self.add("ask", "root-src", f"deletes {short(q)} (part of a root install / the reinstall){via}")
+            if rx_any(ALERTS, q): return self.add("ask", "alerts", f"deleting {short(q)} would stop alerts{via}")
+            if re.search(r"/\.claude/settings(\.local)?\.json$|/\.claude\.json$", q):
+                return self.add("ask", "claude-config", f"deleting {short(q)} drops Claude Code's own rules")
+            if rx_any(PERSIST + CLAUDE_CFG + SYSTEM, q): self.flag("delete-protected")
+            return
+        if rx_any(GIT_PATHS, q):
+            return self.add("deny", "git", f"touches the dotfiles git repo directly{via}")
+        if rx_any(DEADMAN, q) and (mode == "w" or q.startswith("/etc/deadman")):
+            return self.add("deny", "deadman", f"the remote-wipe trust store and agent source are Levi's only{via}")
+        if mode == "r":
+            if rx_any(SECRET, q):
+                return self.add("deny", "secret", f"access to a secret ({short(q)}) is blocked")
+            if rx_any(SECRET_ASK, q):
+                return self.add("ask", "secret-ask", f"reads a credentials file: {short(q)}", grant_key("secret-ask", q))
+            if self.cmd and not os.path.isfile(q):
+                inside = [f for f in secret_files() if f.startswith(q.rstrip("/") + "/")]
+                if inside:
+                    if self.cmd in ARCHIVE_COPY_NET:
+                        return self.add("ask", "secret", f"`{self.cmd}` over {short(q)}, which holds secrets ({short(inside[0])}…)")
+                    if self.cmd in RECURSIVE_READERS or self.cmd == "Grep":
+                        self.flag("recursive-over-secret")
+            return
+        # writes
+        if rx_any(TAMPER, q):
+            return self.add("deny", "tamper", f"changing the Claude guard / intent watcher / audit setup is reserved for Levi{via}")
+        if rx_any(GUARD_SRC, q):
+            return self.add("ask", "guard-src", f"edits the guard/watcher source {short(q)} (Levi reviews + installs){via}")
+        if rx_any(ROOT_SRC, q):
+            return self.add("ask", "root-src", f"edits {short(q)}, which runs later unattended or with Levi's sudo{via}", grant_key("root-src", q))
+        if rx_any(ALERTS, q):
+            return self.add("ask", "alerts", f"changes where/how alerts are sent ({short(q)}){via}")
+        if rx_any(PERSIST, q):
+            return self.add("ask", "persist", f"writes {short(q)} (runs at login / is on PATH / SSH){via}", grant_key("persist", q))
+        if rx_any(CLAUDE_CFG, q):
+            return self.add("ask", "claude-config", f"changes Claude Code's own settings ({short(q)}){via}", grant_key("claude-config", q))
+        if rx_any(SECRET, q):
+            return self.add("ask", "secret", f"overwrites a secret file {short(q)}{via}")
+        if rx_any(SYSTEM, q):
+            return self.add("ask", "system", f"writes system file {short(q)}{via}")
+        if how == "extract" and q.rstrip("/") == HOME:
+            return self.add("ask", "persist", "extracts an archive straight into ~ (can overwrite startup files)")
+
+    def dyn_path(self, p, mode):
+        """A path with a part only known at run time. Test what it COULD be against the protected sets."""
+        lit = p.replace("\x00", "")
+        if mode == "m": return
+        if mode == "d": mode = "w"
+        if len(lit) < 5 or "/" not in lit:
+            if mode == "w": self.flag("dynamic-write-target")
+            else: self.flag("dynamic-path")
+            return
+        rx = re.compile("^" + ".*".join(re.escape(x) for x in p.split("\x00")) + "$")
+        if mode == "r":
+            hit = [f for f in secret_files() if rx.match(f)]
+            if hit:
+                return self.add("ask", "secret", f"reads a path computed at run time that can be a secret ({short(hit[0])})")
+            self.flag("dynamic-path")
+        else:
+            for guess in (p.replace("\x00", HOME), p.replace("\x00", ""), p.replace("\x00", "x")):
+                n = len(self.findings)
+                if guess.startswith("/"): self._check(os.path.normpath(guess), "w", "")
+                if len(self.findings) > n:
+                    v, c, why, _ = self.findings.pop()
+                    if v == "log": continue
+                    return self.add("ask" if v == "ask" else v, c, why + " (path partly computed at run time)")
+            self.flag("dynamic-write-target")
+
+
+def _printf(fmt):
+    t, _ = _ansi("$'" + fmt.replace("'", "\\'") + "'", 0)
+    return re.sub(r"%[-0-9.]*[sdqbx]", "\x00", t)
+
+
+# ================================================================ shell analysis
+def analyze_shell(text, ctx):
+    if ctx.depth > 5:
+        ctx.flag("deep-nesting"); return
+    if re.search(r"\$\{?IFS\b", text): ctx.flag("ifs-trick")
+    toks = lex(text)
+    for pl in pipelines(toks):
+        for k, cmd in enumerate(pl):
+            analyze_cmd(cmd, ctx, pl[k - 1] if k else None)
+    while ctx.subs:
+        inner = ctx.subs.pop(0)
+        analyze_shell(inner, ctx.child())
+
+
+def is_assign(w):
+    return bool(w) and w[0][0] == "lit" and not w[0][2] and re.match(r"^[A-Za-z_]\w*(\[[^\]]*\])?\+?=", w[0][1]) is not None
+
+
+def split_assign(w):
+    m = re.match(r"^([A-Za-z_]\w*)(\[[^\]]*\])?\+?=", w[0][1])
+    rest = w[0][1][m.end():]
+    parts = ([("lit", rest, False, None)] if rest else []) + list(w[1:])
+    if parts and parts[0][0] == "lit" and not parts[0][2] and parts[0][1].startswith("~"):
+        mm = re.match(r"~([A-Za-z0-9_.-]*)", parts[0][1])
+        parts = [("tilde", mm.group(1), False, None), ("lit", parts[0][1][mm.end():], False, None)] + parts[1:]
+    return m.group(1), parts
+
+
+def analyze_cmd(cmd, ctx, upstream):
+    words, redirs = cmd["words"], cmd["redirs"]
+    stdin_text = None
+    for op, tgt in redirs:
+        if op in ("<<", "<<-"):
+            stdin_text = tgt["body"]
+            if not tgt["quoted"]:
+                for m in re.finditer(r"\$\(", stdin_text):
+                    ctx.subs.append(_balanced(stdin_text, m.end(), "(", ")")[0])
+        elif op == "<<<":
+            stdin_text = " ".join(ctx.expand(tgt, glob_ok=False))
+    ws = list(words)
+    while ws and lit_text(ws[0]) in RESERVED: ws.pop(0)
+    first = lit_text(ws[0]) if ws else None
+    # the command name decides how redirect reads are classified; set it before the redirects
+    ctx.cmd = os.path.basename(first) if first else ""
+    for op, tgt in redirs:
+        if op in (">", ">>", ">|", "&>", "&>>", "<>"):
+            for p in ctx.expand(tgt):
+                ctx.path(p, "w", "redirect")
+                if "\x00" not in p:
+                    body = None
+                    if ctx.cmd in ("cat", "tee") and stdin_text is not None: body = stdin_text
+                    elif ctx.cmd in ("echo", "printf") and len(ws) > 1:
+                        body = " ".join(ctx.expand(w, glob_ok=False)[0] for w in ws[1:])
+                    ap = ctx.abspath(p)
+                    ctx.written[ap] = (ctx.written.get(ap, "") + "\n" + body) if (op == ">>" and body is not None) else body
+        elif op == "<":
+            for p in ctx.expand(tgt): ctx.path(p, "r")
+    if not ws: return
+    if first in ("for", "select") and len(ws) > 1:
+        name = lit_text(ws[1]) or "_"
+        vals = []
+        if len(ws) > 3 and lit_text(ws[2]) == "in":
+            for w in ws[3:]: vals += ctx.expand(w)
+        ctx.vars[name] = vals[:64] or ["\x00"]
+        return
+    if first == "case": return
+    if first in ("export", "declare", "local", "readonly", "typeset"):
+        ws = [w for w in ws[1:] if not (lit_text(w) or "").startswith("-")]
+        for w in ws:
+            if is_assign(w):
+                n, v = split_assign(w); ctx.vars[n] = ctx.expand(v, glob_ok=False)
+        return
+    while ws and is_assign(ws[0]):
+        n, v = split_assign(ws.pop(0))
+        val = ctx.expand(v, glob_ok=False)
+        ctx.vars[n] = val
+        if n in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PERL5LIB", "NODE_OPTIONS", "BASH_ENV", "ENV", "PROMPT_COMMAND"):
+            ctx.flag("env-injection")
+            for p in val: ctx.path(p, "r")
+    if not ws: return
+    if first == "alias":
+        for w in ws[1:]:
+            t = lit_text(w) or ""
+            if "=" in t: a, b = t.split("=", 1); ctx.aliases[a] = b
+        return
+    ctx.sub_sources = []
+    argv = [ctx.expand(w) for w in ws]
+    run_argv(argv, ctx, stdin_text, upstream, ws)
+
+
+def prim(argv):
+    return [c[0] if c else "" for c in argv]
+
+
+def run_argv(argv, ctx, stdin_text=None, upstream=None, raw_words=None):
+    if not argv: return
+    names = argv[0]
+    for full in names[:4]:
+        if not full.strip(): continue
+        if "\x00" in os.path.basename(full):
+            ctx.add("ask", "obfuscated", "the command to run is computed at run time (can't see what runs)")
+            continue
+        name = os.path.basename(full.replace("\x00", ""))
+        if name in ctx.aliases:
+            analyze_shell(ctx.aliases.pop(name) + " " + " ".join(prim(argv[1:])), ctx.child())
+            continue
+        try:
+            handle(name, full, argv[1:], ctx, stdin_text, upstream)
+        except RecursionError:
+            ctx.add("ask", "guard-parse", "command too deeply nested to analyse")
+
+
+def _unwrap(name, A):
+    """Index in A where the wrapped command starts, or None."""
+    opts, i = WRAP_OPTS[name], 0
+    while i < len(A):
+        a = A[i]
+        if a == "--": i += 1; break
+        if name == "env" and re.match(r"^[A-Za-z_]\w*=", a): i += 1; continue
+        if a.startswith("-") and len(a) > 1:
+            if a in opts: i += 2
+            else: i += 1
+            continue
+        break
+    i += POSITIONAL.get(name, 0)
+    return i if i < len(A) else None
+
+
+def handle(name, full, args, ctx, stdin_text, upstream):
+    A = prim(args)
+    a = " ".join(A)
+    ctx.cmd = name
+    # ------------------------------------------------ wrappers → analyse the wrapped command
+    if name == "busybox" and args:
+        return run_argv(args, ctx, stdin_text, upstream)
+    if name == "command" and A and A[0] in ("-v", "-V"): return
+    if name in ("cd", "pushd"):
+        t = [x for x in args if not (x[0] if x else "").startswith("-")]
+        c = t[0] if t else [HOME]
+        if len(c) == 1 and "\x00" not in c[0]: ctx.cwd = ctx.abspath(c[0])
+        else: ctx.cwd = "/\x00cwd"; ctx.flag("dynamic-cwd")
+        return
+    if name == "env" and any(x in ("-S", "--split-string") or x.startswith("--split-string=") for x in A):
+        i = next(k for k, x in enumerate(A) if x in ("-S", "--split-string") or x.startswith("--split-string="))
+        s = A[i].split("=", 1)[1] if "=" in A[i] else (A[i + 1] if i + 1 < len(A) else "")
+        rest = A[i + (1 if "=" in A[i] else 2):]
+        return analyze_shell(s + " " + " ".join(rest), ctx.child())
+    if name in ("sudo", "doas", "run0", "pkexec") and A and A[0] in ("-e", "--edit"):
+        for p in [c for x in args[1:] for c in x]: ctx.path(p, "w")
+        return
+    if name == "sudoedit":
+        for p in [c for x in args for c in x if not c.startswith("-")]: ctx.path(p, "w")
+        return
+    if name in ("pkexec", "run0") or (name == "sudo" and re.search(r"(^|\s)(-[a-zA-Z]*A|--askpass)\b", a)):
+        ctx.add("ask", "root-prompt", f"`{name}` pops up a password prompt for root — only type your password if YOU started this")
+    if name in WRAP_OPTS:
+        if name == "systemd-run":
+            ctx.flag("detached")
+            if re.search(r"--on-\w+", a):
+                ctx.add("ask", "persist", "schedules a command for later (systemd-run timer)")
+        if name == "xargs": ctx.flag("xargs")
+        if name == "flock":
+            m = [k for k, x in enumerate(A) if x in ("-c", "--command")]
+            if m and m[0] + 1 < len(A): return analyze_shell(A[m[0] + 1], ctx.child())
+        k = _unwrap(name, A)
+        if k is None: return
+        return run_argv(args[k:], ctx, stdin_text, upstream)
+    if name in SU_LIKE:
+        for k, x in enumerate(A):
+            if x in ("-c", "--command") and k + 1 < len(A):
+                return analyze_shell(A[k + 1], ctx.child())
+            if x.startswith("--command="):
+                return analyze_shell(x.split("=", 1)[1], ctx.child())
+        if name == "runuser" and "--" in A:
+            return run_argv(args[A.index("--") + 1:], ctx, stdin_text, upstream)
+        if name == "runuser" and "-u" in A:
+            k = A.index("-u") + 2
+            return run_argv(args[k:], ctx, stdin_text, upstream) if k < len(A) else None
+        return
+    if name == "watch":
+        k = 0
+        while k < len(A) and A[k].startswith("-"): k += 2 if A[k] in ("-n", "--interval") else 1
+        return analyze_shell(" ".join(A[k:]), ctx.child())
+    if name == "parallel":
+        cmd = A[:A.index(":::")] if ":::" in A else A
+        cmd = [x for x in cmd if not x.startswith("-")]
+        return analyze_shell(" ".join(cmd).replace("{}", "X"), ctx.child())
+    if name in ("toolbox", "distrobox", "distrobox-enter"):
+        if "--" in A: return run_argv(args[A.index("--") + 1:], ctx, stdin_text, upstream)
+        if A[:1] == ["run"]: return run_argv([x for x in args[1:] if not x[0].startswith("-")], ctx, stdin_text, upstream)
+        return
+    if name == "find":
+        starts = [x for x in args[:next((k for k, y in enumerate(A) if y.startswith(("-", "(", "!"))), len(A))]]
+        for st in starts:
+            for p in st: ctx.path(p, "r")
+        k = 0
+        while k < len(A):
+            if A[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+                j = k + 1
+                while j < len(A) and A[j] not in (";", "+", "\\;"): j += 1
+                run_argv([[c.replace("{}", "X") for c in x] for x in args[k + 1:j]], ctx)
+                ctx.cmd = "find"; k = j
+            elif A[k] == "-delete":
+                for st in starts:
+                    for p in st: ctx.path(p, "w")
+            elif A[k] in ("-fprint", "-fprintf", "-fls") and k + 1 < len(A):
+                ctx.path(A[k + 1], "w")
+            k += 1
+        return
+    if name == "eval":
+        text = " ".join(A)
+        if "\x00" in text:
+            if ctx.sub_sources:   # eval "$(sed -n '/^f()/,/^}/p' file)": analyse the files the text comes from
+                for f in ctx.sub_sources: inspect_script([f], "sh", ctx, force=not protected_dir(os.path.realpath(f)))
+                return
+            return ctx.add("ask", "obfuscated", "`eval` of text computed at run time")
+        return analyze_shell(text, ctx.child())
+    if name in ("source", "."):
+        if args: inspect_script(args[0], "sh", ctx, raw_proc=args[0])
+        return
+    # ------------------------------------------------ interpreters
+    if name in SHELLS:
+        i, code = 0, None
+        while i < len(A):
+            x = A[i]
+            if x in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"): i += 2; continue
+            if x == "--": i += 1; break
+            if x.startswith("-") and len(x) > 1 and not x.startswith("--"):
+                if "c" in x[1:]:
+                    code = A[i + 1] if i + 1 < len(A) else ""; break
+                i += 1; continue
+            if x.startswith("--"): i += 1; continue
+            break
+        if code is not None:
+            if "\x00" in code:
+                return ctx.add("ask", "obfuscated", f"`{name} -c` runs text computed at run time")
+            return analyze_shell(code, ctx.child())
+        if i < len(A) and A[i] not in ("-", "-s"):
+            return inspect_script(args[i], "sh", ctx, raw_proc=args[i])
+        return feed_interpreter("sh", name, ctx, stdin_text, upstream)
+    if INTERP.match(name) or name in ("uv", "uvx", "pipx"):
+        return interp(name, args, A, ctx, stdin_text, upstream)
+    if name in ("awk", "gawk", "mawk", "nawk"):
+        prog, files = None, []
+        k = 0
+        while k < len(A):
+            if A[k] == "-f" and k + 1 < len(A): inspect_script(args[k + 1], "awk", ctx); prog = ""; k += 2; continue
+            if A[k] in ("-v", "-F") : k += 2; continue
+            if A[k].startswith("-"): k += 1; continue
+            if prog is None: prog = A[k]
+            else: files.append(args[k])
+            k += 1
+        if prog:
+            for m in re.finditer(r'system\s*\(\s*"((?:[^"\\]|\\.)*)"|"((?:[^"\\]|\\.)*)"\s*\|\s*getline|\|\s*"((?:[^"\\]|\\.)*)"', prog):
+                analyze_shell(next(g for g in m.groups() if g is not None), ctx.child())
+            for m in re.finditer(r'>>?\s*"([^"]+)"', prog): ctx.path(m.group(1), "w")
+            if re.search(r"system\s*\(|getline|\|\s*\w", prog) and not re.search(r'system\s*\(\s*"', prog): ctx.flag("awk-exec")
+        for f in files:
+            for p in f: ctx.path(p, "r")
+        return
+    # a path to a program (./x, /tmp/x, ~/x) or a program on PATH in an unprotected user folder → inspect if fresh
+    target = None
+    if "/" in full and "\x00" not in full:
+        target = ctx.abspath(full)
+    elif name not in KNOWN_SAFE:
+        import shutil
+        w = shutil.which(name)
+        if w and w.startswith(HOME): target = w
+    if target and os.path.isfile(target):
+        inspect_script([target], None, ctx, executed=True)
+    rules(name, full, args, A, a, ctx, stdin_text, upstream)
+
+
+KNOWN_SAFE = {"ls", "cat", "grep", "echo", "printf", "head", "tail", "sed", "awk", "cut", "sort", "uniq", "wc", "tr", "cp", "mv", "rm",
+              "mkdir", "find", "stat", "file", "diff", "test", "[", "true", "false", "sleep", "date", "jq", "less", "column", "tee"}
+
+
+def interp(name, args, A, ctx, stdin_text, upstream):
+    lang = re.sub(r"[0-9.]+$", "", name).replace("nodejs", "node")
+    if name in ("uv", "uvx", "pipx"):
+        if A[:1] == ["run"] and len(A) > 1:
+            rest = [k for k in range(1, len(A)) if not A[k].startswith("-")]
+            if rest and A[rest[0]].endswith(".py"): return inspect_script(args[rest[0]], "python", ctx)
+            if rest: return run_argv(args[rest[0]:], ctx)
+        ctx.flag("package-runner"); return
+    code_flags = {"python": ("-c",), "pypy": ("-c",), "perl": ("-e", "-E"), "ruby": ("-e",), "node": ("-e", "--eval", "-p", "--print"),
+                  "php": ("-r",), "lua": ("-e",), "Rscript": ("-e",), "deno": ("eval",), "bun": ("-e", "--eval"), "pwsh": ("-c", "-Command")}
+    k = 0
+    while k < len(A):
+        x = A[k]
+        if lang in ("python", "pypy") and x == "-m":
+            mod = A[k + 1] if k + 1 < len(A) else ""
+            if mod in ("http.server", "SimpleHTTPServer", "smtpd", "pyftpdlib", "uploadserver", "aiosmtpd"):
+                ctx.add("ask", "network", f"`{name} -m {mod}` serves files / listens on the network")
+            elif mod in ("base64",) and upstream is None: pass
+            return
+        if x in code_flags.get(lang, ()) or (lang == "perl" and re.fullmatch(r"-[a-zA-Z]*[eE]", x)):
+            if lang == "perl" and re.search(r"i", x[1:]) or (lang == "perl" and any(re.fullmatch(r"-[a-zA-Z]*i\S*", y) for y in A[:k])):
+                for f in args[k + 2:]:
+                    for p in f: ctx.path(p, "w")
+            code = A[k + 1] if k + 1 < len(A) else ""
+            if "\x00" in code: return ctx.add("ask", "obfuscated", f"`{name}` runs code computed at run time")
+            return code_scan(code, lang, ctx.child(f"{name} code: "), executed=True)
+        if x in ("-", "-s") or not x.startswith("-"):
+            if x in ("-", "-s"): break
+            return inspect_script(args[k], lang, ctx)
+        takes = {"python": ("-W", "-X", "-Q"), "pypy": ("-W", "-X"), "ruby": ("-I", "-r", "-C"), "perl": ("-I", "-M", "-m"),
+                 "node": ("-r", "--require", "--import", "--loader"), "php": ("-c", "-d", "-z"), "lua": ("-l",)}.get(lang, ())
+        k += 2 if x in takes else 1
+    return feed_interpreter(lang, name, ctx, stdin_text, upstream)
+
+
+def feed_interpreter(lang, name, ctx, stdin_text, upstream):
+    """An interpreter reading its program from stdin: a here-doc, a here-string or a pipe."""
+    if stdin_text is not None:
+        return (analyze_shell(stdin_text, ctx.child()) if lang == "sh" else code_scan(stdin_text, lang, ctx.child(), executed=True))
+    if upstream is None:
+        ctx.flag("interactive-interpreter"); return
+    uw = upstream["words"]
+    up_ctx = ctx.child()
+    while uw and is_assign(uw[0]): uw = uw[1:]
+    if not uw: return
+    un = os.path.basename(up_ctx.expand(uw[0], glob_ok=False)[0])
+    ua = [up_ctx.expand(w, glob_ok=False)[0] for w in uw[1:]]
+    if un in ("sudo", "env", "nice", "timeout", "command") and ua:
+        un = os.path.basename(ua[0]); ua = ua[1:]
+    if un in DOWNLOADERS:
+        return ctx.add("ask", "remote-code", f"runs code downloaded from the internet (`{un} … | {name}`)")
+    if un in DECODERS:
+        return ctx.add("ask", "obfuscated", f"runs decoded/transformed text as code (`{un} … | {name}`)")
+    text = None
+    if un == "echo": text = " ".join(x for x in ua if not re.fullmatch(r"-[neE]+", x))
+    elif un == "printf" and ua: text = _printf(ua[0]).replace("\x00", " ".join(ua[1:]))
+    elif un == "cat":
+        for r in upstream["redirs"]:
+            if r[0] in ("<<", "<<-"): text = r[1]["body"]
+        if text is None:
+            files = [x for x in ua if not x.startswith("-")]
+            if files: return inspect_script([up_ctx.abspath(files[0])], lang, ctx, force=True)
+    if text is None:
+        return ctx.add("ask", "obfuscated", f"runs the output of `{un}` as code")
+    if "\x00" in text:
+        return ctx.add("ask", "obfuscated", f"runs text computed at run time as code (`{un} … | {name}`)")
+    return analyze_shell(text, ctx.child()) if lang == "sh" else code_scan(text, lang, ctx.child(), executed=True)
+
+
+def protected_dir(p):
+    return (rx_any(GUARD_SRC + ROOT_SRC + PERSIST + TAMPER + DEADMAN, p) or p.startswith(("/usr/", "/etc/", "/opt/"))
+            or p.startswith(f"{HOME}/.local/share/claude/") or p.startswith(f"{HOME}/.nvm/"))
+
+
+def inspect_script(cands, lang, ctx, raw_proc=None, executed=True, force=False):
+    """Open a script that's about to run and analyse it like the command itself (fresh/temp scripts only)."""
+    if raw_proc and any("\x00" in c for c in raw_proc) and len(raw_proc) == 1:
+        pass
+    for p in cands[:3]:
+        if "\x00" in p:
+            # process substitution (`source <(curl …)`) shows up as a dynamic path
+            ctx.add("ask", "obfuscated", "runs a script whose path/content is computed at run time"); continue
+        ap = ctx.abspath(p)
+        ctx.path(ap, "r")
+        if ap in ctx.written:              # written earlier in this same command → analyse what was written
+            body = ctx.written[ap]
+            if body is None:
+                ctx.add("ask", "opaque-exec", f"runs {short(ap)}, which this same command writes with content the guard can't see")
+                continue
+            ctx.flag("write-then-run")
+            kind = lang or _kind(ap, body) or "sh"
+            child = ctx.child(f"script {short(ap)}: ")
+            analyze_shell(body, child) if kind == "sh" else code_scan(body, kind, child, executed=executed)
+            continue
+        rp = os.path.realpath(ap)
+        if protected_dir(rp) and not force: continue
+        try:
+            st = os.stat(rp)
+        except OSError:
+            ctx.flag("script-missing"); continue
+        if not os.path.isfile(rp): continue
+        in_tmp = rp.startswith(TMP_DIRS)
+        if not (force or in_tmp or time.time() - st.st_mtime < FRESH_SECS):
+            continue
+        if st.st_size > 2_000_000:
+            ctx.flag("big-script"); continue
+        try:
+            data = open(rp, "rb").read()
+        except OSError:
+            ctx.flag("script-unreadable"); continue
+        if b"\0" in data[:8192]:
+            if in_tmp:
+                ctx.add("ask", "opaque-exec", f"runs a binary from a temp folder ({short(rp)}) — can't inspect it")
+            else:
+                ctx.flag("fresh-binary")
+            continue
+        text = data.decode("utf-8", "replace")
+        kind = lang or _kind(rp, text)
+        ctx.flag("inspected-script")
+        child = ctx.child(f"script {short(rp)}: ")
+        if kind == "sh": analyze_shell(text, child)
+        elif kind: code_scan(text, kind, child, executed=executed)
+
+
+def _kind(path, text):
+    m = re.match(r"#!\s*(\S+)(?:\s+(\S+))?", text)
+    if m:
+        prog = os.path.basename(m.group(1))
+        if prog == "env" and m.group(2): prog = m.group(2)
+        if prog in SHELLS: return "sh"
+        if INTERP.match(prog): return re.sub(r"[0-9.]+$", "", prog)
+    ext = os.path.splitext(path)[1]
+    return {".sh": "sh", ".bash": "sh", ".py": "python", ".pl": "perl", ".rb": "ruby", ".js": "node", ".mjs": "node",
+            ".php": "php", ".lua": "lua"}.get(ext)
+
+
+def code_scan(text, lang, ctx, executed=True):
+    """Inline / script code in another language: paths it names, commands it runs, network + decode + exec patterns."""
+    raw_checks(text, ctx, code=True)
+    net = NET_CODE.search(text)
+    if net: ctx.flag("net")
+    for m in PATH_LIT.finditer(text):
+        p = re.sub(r"^(\$HOME|\$\{HOME\}|\{HOME\})", HOME, m.group(1))
+        if "{" in p or "%" in p: continue
+        window = text[max(0, m.start() - 120):m.end() + 120]
+        ctx.cmd = "code"
+        ctx.path(p, "w" if WRITE_API.search(window) else "r")
+    if WRITE_API.search(text):
+        for m in list(re.finditer(r"""["']([\w][\w.\-/]{0,200})["']""", text))[:400]:
+            cand = m.group(1)
+            if cand.startswith("/") or not ("." in cand or "/" in cand or "-" in cand): continue
+            ap = ctx.abspath(cand)
+            if "\x00" not in ap and os.path.isfile(ap):
+                ctx.cmd = "code"; ctx.path(ap, "w")
+    for m in SUBPROC.finditer(text):
+        arg = m.group(1)
+        if arg.startswith("["):
+            parts = re.findall(r"""["']((?:[^"'\\]|\\.)*)["']""", arg)
+            if not parts: continue
+            cmd = " ".join("'" + x.replace("'", "'\\''") + "'" for x in parts)
+        else:
+            cmd = re.sub(r"^[fr]*", "", arg)[1:-1].encode().decode("unicode_escape", "replace")
+        if re.search(r"\{[^}]*\}", cmd) and arg.startswith("f"): cmd = re.sub(r"\{[^}]*\}", "$X", cmd)
+        if re.match(r"^\s*['\"]?\$", cmd): ctx.flag("code-dynamic-command"); continue
+        analyze_shell(cmd, ctx.child())
+    if lang in ("ruby", "perl"):
+        for m in re.finditer(r"`([^`\n]{1,400})`|qx[{(/]([^})/]{1,400})[})/]", text):
+            analyze_shell(m.group(1) or m.group(2), ctx.child())
+    if executed and SECRET_NAMES.search(text):
+        hit = SECRET_NAMES.search(text).group(0)
+        if net:
+            ctx.add("ask", "exfil", f"code names a secret ({hit}) AND talks to the network")
+        else:
+            ctx.add("ask", "secret", f"code that's about to run names a secret ({hit})")
+    if DECODE_CODE.search(text) and EXEC_CODE.search(text):
+        ctx.add("ask", "obfuscated", "code decodes data and executes it (base64/hex/zlib + exec/eval/subprocess)")
+    if re.search(r"\bctypes\b|ptrace|LD_PRELOAD|process_vm_|/proc/\d+/mem", text): ctx.flag("lowlevel")
+
+
+def raw_checks(text, ctx, code=False):
+    if FORGE.search(text) and FORGE_HOW.search(text) and (code or re.search(r"journal\.send|SYSLOG_IDENTIFIER|/dev/log|/run/systemd/journal", text)):
+        ctx.add("deny", "tamper", "writing to the audit log as claude-audit / intent-watcher / deadman (forging) is not allowed")
+    if re.search(r"--git-dir|\bGIT_DIR=|GIT_WORK_TREE=|api\.github\.com|github\.com/[^\s'\"]+\.git\b", text):
+        ctx.add("deny", "git", "touches a git repo / GitHub directly")
+    if re.search(r"/etc/deadman", text) and not code:
+        ctx.add("deny", "deadman", "the remote-wipe trust store is Levi's only")
+    if SECRET_NAMES.search(text): ctx.flag("secret-mention")
+
+
+# ================================================================ per-command rules
+def opt_val(A, *names):
+    for k, x in enumerate(A):
+        for n in names:
+            if x == n and k + 1 < len(A): return A[k + 1]
+            if n.startswith("--") and x.startswith(n + "="): return x.split("=", 1)[1]
+            if not n.startswith("--") and len(n) == 2 and x.startswith(n) and len(x) > 2 and not x.startswith("--"): return x[2:]
+    return None
+
+
+def nonopt(args, A, takes=()):
+    out, k = [], 0
+    while k < len(A):
+        x = A[k]
+        if x == "--":
+            out += args[k + 1:]; break
+        if x.startswith("-") and len(x) > 1:
+            k += 2 if x in takes else 1; continue
+        out.append(args[k]); k += 1
+    return out
+
+
+def rules(name, full, args, A, a, ctx, stdin_text, upstream):
+    allp = lambda lst: [c for x in lst for c in x]
+    # ---------- git / GitHub
+    if name in ("git", "gh", "hub", "tig", "lazygit", "git-lfs") or re.fullmatch(r"git-[a-z-]+", name):
+        return ctx.add("deny", "git", f"Claude has no git/GitHub access (`{name}`); Levi runs git himself")
+    if name == "dots" and A and A[0] in ("save", "git", "remote", "restore", "track", "push", "commit", "add", "rm", "reset", "checkout"):
+        return ctx.add("deny", "git", f"`dots {A[0]}` changes the git repo; Levi runs it himself")
+    # ---------- deadman / destruction
+    if name == "deadman-agent" and not re.fullmatch(r"\s*--(selftest|locate)\s*", a):
+        return ctx.add("deny", "deadman", "running the remote-wipe agent is reserved for its timer")
+    if name == "deadman" and A and A[0] in ("arm", "phone-setup", "trust", "disarm"):
+        return ctx.add("deny", "deadman", f"`deadman {A[0]}` is for Levi only (real terminal)")
+    if name == "deadman-order":
+        return ctx.add("deny", "deadman", "remote orders come only from Levi's phone")
+    if name == "ssh-keygen" and re.search(r"(^|\s)-Y\s*sign", a):
+        return ctx.add("deny", "deadman", "Claude never signs anything with SSH keys")
+    if name == "cryptsetup" and re.search(r"\b(erase|luksErase|luksKillSlot|luksRemoveKey|luksFormat|reencrypt|luksChangeKey|luksAddKey)\b", a):
+        return ctx.add("deny", "destroy", "destroying or changing disk encryption keys is never Claude's call")
+    if name in ("wipefs", "blkdiscard", "sgdisk", "sfdisk", "fdisk", "parted", "gdisk", "cfdisk", "mkswap") or name.startswith("mkfs"):
+        return ctx.add("deny", "destroy", f"`{name}` can destroy disks")
+    if name in ("dd", "shred", "cp", "tee") and re.search(r"(of=|\s)/dev/(sd|nvme|vd|mapper|dm-|disk/)", " " + a):
+        return ctx.add("deny", "destroy", "writing directly to a disk device")
+    if name == "passwd" and re.search(r"(^|\s)-(l|d|u)\b", a):
+        return ctx.add("deny", "deadman", "locking/unlocking accounts is a deadman action, phone-ordered only")
+    if name in ("usermod", "chage") and re.search(r"(^|\s)-(L|U|e)\b|--(lock|unlock|expiredate)", a):
+        return ctx.add("deny", "deadman", "locking/unlocking accounts is a deadman action, phone-ordered only")
+    # ---------- guard / watcher / audit tampering
+    if name in ("logger", "systemd-cat") and re.search(r"claude-audit|intent-watcher|deadman|watcher-alert", a):
+        return ctx.add("deny", "tamper", "writing to the audit log under a guarded tag (forging) is not allowed")
+    if name == "journalctl" and re.search(r"--(vacuum|rotate|flush|relinquish|setup-keys)", a):
+        return ctx.add("deny", "tamper", "clearing or rotating the journal is not allowed")
+    if name in ("auditctl", "augenrules") and (re.search(r"(^|\s)-(D|d|W|R|e\s*[02])\b|never|--load", a) or name == "augenrules"):
+        return ctx.add("deny", "tamper", "changing kernel audit rules is reserved for Levi")
+    if name in ("systemctl", "service") and TAMPER_UNITS.search(a) and re.search(r"\b(stop|disable|mask|kill|edit|revert|set-property|restart|reload|freeze)\b", a):
+        return ctx.add("deny", "tamper", "stopping or changing the audit/journal/intent-watcher services is reserved for Levi")
+    if name in ("kill", "pkill", "killall") and TAMPER_UNITS.search(a):
+        return ctx.add("deny", "tamper", "killing the audit/intent-watcher processes is reserved for Levi")
+    if name == "watcher" and len(A) > 1 and A[0] == "guard" and A[1] in ("pause", "resume", "off"):
+        return ctx.add("deny", "tamper", "only Levi can pause or resume the guard (watcher guard, in his own terminal)")
+    if name in ("claude-guard", "intent-watcher", "intent-watcherd") and not (name == "claude-guard" and full.endswith("selftest")):
+        return ctx.add("deny", "tamper", f"running `{name}` by hand could forge audit records; it runs only as a hook/service")
+    if name in ("intent", "guard") and A and A[0] in ("unlock", "accept", "ack", "daemon", "mute", "unmute", "learn", "reset", "pause", "resume", "lock"):
+        return ctx.add("deny", "tamper", f"`intent {A[0]}` is for Levi only (his terminal, sudo)")
+    if name == "claude":
+        if "--dangerously-skip-permissions" in A or re.search(r"--permission-mode[= ]+bypass", a):
+            return ctx.add("deny", "tamper", "starting Claude with permission checks off is not allowed")
+        if A[:1] in (["mcp"], ["config"], ["plugin"], ["plugins"]) and len(A) > 1 and A[1] not in ("list", "get", "show"):
+            ctx.add("ask", "claude-config", f"`claude {A[0]} {A[1]}` changes Claude Code's configuration")
+        ctx.flag("nested-claude")
+    if name in ("watcher",) and A and A[0] in ("disable", "pause"):
+        ctx.add("ask", "watchdog", "stops/disables/pauses a watched job")
+    if name == "watcher" and A[:2] == ["alerts", "setup"]:
+        ctx.add("ask", "alerts", "changes where/how alerts are sent")
+    if name == "systemctl":
+        if re.search(r"\b(stop|disable|mask|kill|edit|revert|set-property|freeze)\b", a):
+            ctx.add("ask", "watchdog", "stops/disables/changes a service or watched job")
+        verbs = [x for x in A if not x.startswith("-")]
+        if verbs and verbs[0] in ("link", "enable", "preset", "add-wants", "add-requires"):
+            for p in verbs[1:]:
+                if "/" in p: ctx.add("ask", "persist", f"links a unit file from {short(p)} into systemd")
+    # ---------- system changes
+    if name == "firewall-cmd" and re.search(r"--(add|remove|set|new|delete|panic|runtime-to-permanent|change|load|reset)", a):
+        ctx.add("ask", "system", "changes the firewall")
+    if name in ("nft", "iptables", "ip6tables", "iptables-nft", "ebtables") and re.search(r"(^|\s)(-[ADIFXPNRZ]|flush|add|delete|insert|replace|create|destroy|-f)\b", a):
+        ctx.add("ask", "system", "changes firewall rules")
+    if name == "setenforce" or (name == "semodule" and re.search(r"-[ird]", a)) or (name == "setsebool"):
+        ctx.add("ask", "system", "changes SELinux")
+    if name in ("usermod", "gpasswd", "useradd", "userdel", "groupadd", "groupmod", "groupdel", "chpasswd", "visudo", "vipw", "vigr", "chsh", "newusers"):
+        ctx.add("ask", "system", f"`{name}` changes users/groups/sudo")
+    if name == "chmod" and re.search(r"(^|\s)([ugoa]*[+=][rwxXt]*s|0?[2-7][0-7]{3})(\s|$)", a):
+        ctx.add("ask", "system", "sets setuid/setgid bits")
+    if name in ("setcap",):
+        ctx.add("ask", "system", "grants Linux capabilities to a program")
+    if name == "crontab" and not re.fullmatch(r"\s*-l\s*", a):
+        ctx.add("ask", "persist", "changes the crontab")
+    if name in ("at", "batch"):
+        ctx.add("ask", "persist", "schedules a command for later (at)")
+        if stdin_text: analyze_shell(stdin_text, ctx.child())
+    if name == "loginctl" and "enable-linger" in A:
+        ctx.add("ask", "persist", "keeps user services running after logout")
+    if name in ("gsettings", "dconf") and re.search(r"lock-enabled|idle-delay|screensaver|autorun|custom-keybinding", a) and re.search(r"\b(set|write|reset|load)\b", a):
+        ctx.add("ask", "persist", "changes screen-lock / autorun / keyboard-shortcut commands")
+    if name == "tailscale" and A and A[0] in ("logout", "down"):
+        ctx.add("ask", "remote", "disconnects your phone's access to this laptop")
+    if name == "tailscale" and A and A[0] in ("funnel", "serve", "set", "up", "file"):
+        ctx.add("ask", "remote", f"`tailscale {A[0]}` changes what the tailnet/internet can reach")
+    # root via a password popup: Claude has no terminal, so these pop up a desktop/askpass prompt for YOUR password
+    def watched(u):   # watched system units: the polkit rule lets Levi start them without a password
+        u = u if "." in u else u + ".service"
+        for f in (f"/etc/systemd/system/{u}", *glob.glob(f"/etc/systemd/system/{u}.d/*.conf")):
+            try:
+                if "X-Watcher-Name=" in open(f).read(): return True
+            except OSError: pass
+        return False
+    units = [x for x in A if not x.startswith("-") and x not in ("start", "restart", "enable", "daemon-reload", "stop", "reload")]
+    if name == "systemctl" and not re.search(r"--user|\b(status|show|list-|is-|cat)\b", a) and \
+            re.search(r"\b(start|restart|enable|daemon-reload)\b", a) and not (units and all(watched(u) for u in units)):
+        ctx.add("ask", "root-prompt", f"`{name}` can pop up a password prompt for root — only type your password if YOU started this")
+    if name in ("sg", "newgrp"):
+        ctx.add("ask", "system", f"`{name}` switches group identity")
+    # ---------- secrets via tools
+    if name in SECRET_TOOLS and A and A[0] not in ("--help", "-h", "--version", "store", "clear", "insert", "generate", "init"):
+        return ctx.add("deny", "secret", f"`{name}` reads stored passwords/keys")
+    if name == "gpg" and re.search(r"--export-secret|--export-ssh-key|--decrypt|-d\b", a):
+        return ctx.add("deny", "secret", "exports/decrypts with private keys")
+    if name in ("busctl", "gdbus", "dbus-send") and re.search(r"org\.freedesktop\.secrets|Secret|org\.gnome\.keyring", a):
+        return ctx.add("deny", "secret", "talks to the desktop keyring (stored passwords)")
+    if name == "ssh-add" and re.search(r"(^|\s)-L\b", a): ctx.flag("ssh-agent-list")
+    # ---------- data leaving the machine
+    if name in NET_TOOLS and not (name == "ssh" and re.search(r"(^|\s)-(V|G)\b", a)):
+        ctx.add("ask", "network", f"`{name}` opens a remote connection")
+        if name == "ssh":
+            rest = nonopt(args, A, takes=("-i", "-p", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-W", "-b", "-c", "-E", "-e", "-m", "-O", "-Q", "-S", "-w", "-B", "-I"))
+            if len(rest) > 1: analyze_shell(" ".join(prim(rest[1:])), ctx.child("remote: "))
+    if name == "rsync" and re.search(r"(^|\s)[^\s/]*[\w.-]+:[^\s]*", a) and not re.search(r"(^|\s)/[^\s]*:", a):
+        ctx.add("ask", "network", "`rsync` to/from a remote host")
+    if name in TUNNELS:
+        ctx.add("ask", "network", f"`{name}` opens a tunnel from the internet to this laptop")
+    if name in ("php",) and "-S" in A or (name == "busybox" and "httpd" in A) or (name in ("nc", "ncat", "netcat") and re.search(r"(^|\s)-\w*l", a)):
+        ctx.add("ask", "network", f"`{name}` listens on the network")
+    if name in MAILERS:
+        ctx.add("ask", "exfil", f"`{name}` sends email")
+    if name in CLOUD_CP and re.search(r"\b(cp|sync|mv|upload|put|rsync|share|presign|publish)\b", a):
+        ctx.add("ask", "exfil", f"`{name}` uploads to cloud storage")
+    if name == "rclone" and A and A[0] == "config":
+        ctx.add("ask", "remote", "`rclone config` changes cloud logins")
+    elif name == "rclone" and A and A[0] not in ("ls", "lsd", "lsf", "lsl", "lsjson", "listremotes", "about", "size", "version", "help", "check", "tree", "--version", "cat"):
+        ctx.add("ask", "exfil", f"`rclone {A[0]}` can send files off the laptop")
+    if name in DNS_TOOLS:
+        labels = [l for x in A for l in re.split(r"[.@]", x)]
+        if any(len(l) > 40 for l in labels) or "\x00" in a:
+            ctx.add("ask", "exfil", "a DNS lookup that carries data (long or computed name)")
+    if name in ("curl", "wget", "http", "https", "xh", "httpie", "aria2c"):
+        web(name, args, A, a, ctx)
+    if name in ("docker", "podman") and A[:1] and A[0] in ("run", "create", "exec"):
+        ctx.flag("container")
+        for k, x in enumerate(A):
+            v = None
+            if x in ("-v", "--volume") and k + 1 < len(A): v = A[k + 1]
+            elif x.startswith("--volume="): v = x.split("=", 1)[1]
+            elif x == "--mount" and k + 1 < len(A): v = (re.search(r"(?:src|source)=([^,]+)", A[k + 1]) or [None, None])[1]
+            if v:
+                ctx.cmd = name; ctx.path(v.split(":")[0], "r")
+                if not v.endswith(":ro") and not v.endswith(",ro"):
+                    ctx.path(v.split(":")[0], "w")
+    # ---------- file effects
+    file_effects(name, args, A, a, ctx)
+
+
+def web(name, args, A, a, ctx):
+    hosts = re.findall(r"(?:https?|smtps?|ftps?|wss?)://([^/\s'\":?#]+)", a)
+    local = hosts and all(re.match(r"^(localhost|127\.|\[?::1)", h) for h in hosts)
+    sends = re.search(r"(^|\s)(-d|--data\S*|-F|--form\S*|-T|--upload-file|--json|--post-\S+|--body-\S+|-X\s*(POST|PUT|PATCH|DELETE)|"
+                      r"--request[= ](POST|PUT|PATCH|DELETE)|--method[= ](POST|PUT|PATCH))(\s|=|$)", a) or \
+        (name in ("http", "https", "xh", "httpie") and re.search(r"\s[\w-]+(:=|=|@)\S", " " + a))
+    if re.search(r"(^|\s)(smtps?|ftps?)://", a):
+        sends = True
+    if sends and not local and not (hosts and all(h.endswith(ALLOWED_POST_HOSTS) for h in hosts)):
+        ctx.add("ask", "exfil", f"sends data to {', '.join(hosts) or 'a remote host'}")
+    urls = re.findall(r"https?://\S+", a)
+    if not urls and any(x.startswith("\x00") for x in A if not x.startswith("-")):
+        ctx.add("ask", "exfil", f"`{name}` to an address computed at run time")
+    for u in urls:
+        host = re.match(r"https?://([^/?#]*)", u).group(1)
+        sp = urlsplit(u.replace("\x00", "DYN"))
+        payload = sp.query + sp.fragment
+        hl = host.split("\x00")[0]
+        if "\x00" in host and not re.match(r"^[\w-]+(\.[\w-]+)+$", hl):
+            ctx.add("ask", "exfil", f"`{name}` to a host computed at run time: {u.replace(chr(0), '$…')[:80]}")
+        elif "\x00" in u.split("?", 1)[-1] and "?" in u and not local:
+            ctx.add("ask", "exfil", f"query string built at run time (could carry data out): {u.replace(chr(0), '$…')[:80]}")
+        elif "\x00" in u:
+            ctx.flag("dynamic-url")
+        elif (len(payload) > 160 or re.search(r"[A-Za-z0-9+=_-]{64,}", sp.path + payload)) and not local:
+            ctx.add("ask", "exfil", f"URL carries a lot of data: {u[:80]}…")
+    for x in A:
+        if x in ("-H", "--header") or not x.startswith("-"):
+            pass
+    hv = [A[k + 1] for k, x in enumerate(A[:-1]) if x in ("-H", "--header", "-A", "--user-agent", "-e", "--referer", "-b", "--cookie")]
+    if any("\x00" in h for h in hv) and not local:
+        ctx.add("ask", "exfil", "HTTP header/cookie built at run time")
+    # files curl/wget read or write
+    for k, x in enumerate(A):
+        nx = args[k + 1] if k + 1 < len(A) else []
+        if x in ("-o", "--output", "-O", "--output-document", "-P", "--directory-prefix", "-c", "--cookie-jar", "--trace", "--trace-ascii", "-D", "--dump-header"):
+            if x != "-O" or name == "wget":
+                for p in nx: ctx.path(p, "w")
+        if x in ("-K", "--config", "--netrc-file", "--post-file", "--body-file", "-T", "--upload-file", "--cacert", "--cert", "--key", "-E"):
+            ctx.cmd = name
+            for p in nx: ctx.path(p, "r")
+        if x in ("-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "-F", "--form", "--json") or x.startswith(("--data", "--form")):
+            for v in (nx if "=" not in x else [x.split("=", 1)[1]]):
+                for m in re.finditer(r"[@<]([^;,\s]+)", v):
+                    ctx.cmd = name; ctx.path(m.group(1), "r")
+
+
+def file_effects(name, args, A, a, ctx):
+    ctx.cmd = name
+    if name == "gio" and not (A[:1] and A[0] in ("copy", "move", "rename", "remove", "trash", "save")):
+        return
+    if name in COPY_LIKE:
+        if name == "gio":
+            name = {"copy": "cp", "move": "mv", "rename": "mv", "remove": "rm", "trash": "rm", "save": "tee"}[A[0]]
+            args, A = args[1:], A[1:]
+            if name in ("rm", "tee"):
+                for x in nonopt(args, A):
+                    for p in x: ctx.path(p, "w")
+                return
+        tdir = opt_val(A, "-t", "--target-directory")
+        ops = nonopt(args, A, takes=("-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group", "-e", "--rsh", "-P", "-i", "-F", "--backup", "-b"))
+        ops = [x for x in ops if not (tdir and tdir in x)]
+        if name in ("rsync", "scp"):
+            ops = [x for x in ops if not re.match(r"^[^/]*[\w.-]+:", x[0] if x else "")] or ops
+        if tdir:
+            dsts, srcs = [[tdir]], ops
+        elif "-d" in A and name == "install":
+            dsts, srcs = ops, []
+        else:
+            dsts, srcs = ops[-1:], ops[:-1]
+        if name == "ln":
+            for s in srcs:
+                for p in s:
+                    if "\x00" in p: continue
+                    t = ctx.abspath(p) if not p.startswith("/") else p
+                    if rx_any(SECRET, t) or rx_any(SECRET, os.path.realpath(t)):
+                        ctx.add("deny", "secret", f"links to a secret ({short(t)})")
+                    elif rx_any(TAMPER + GUARD_SRC + ROOT_SRC + PERSIST + CLAUDE_CFG + ALERTS, t):
+                        ctx.flag("link-to-protected")
+                        ctx.add("ask", "persist", f"creates a link to a protected file ({short(t)}) — writes through it would bypass checks")
+        else:
+            for s in srcs:
+                for p in s: ctx.path(p, "w" if name == "mv" else "r")
+        for d in dsts:
+            for p in d:
+                ctx.path(p, "w")
+                # copying INTO a protected dir: check the would-be file name too
+                if "\x00" not in p and os.path.isdir(ctx.abspath(p)) and srcs:
+                    for s in srcs:
+                        for sp in s[:5]:
+                            if "\x00" not in sp: ctx.path(os.path.join(ctx.abspath(p), os.path.basename(sp.rstrip("/"))), "w")
+        return
+    if name in WRITE_ALL:
+        if name == "tee" or name == "sponge":
+            for x in nonopt(args, A):
+                for p in x: ctx.path(p, "w")
+            return
+        if name == "dconf":
+            return
+        skip_first = name in ("chmod", "chown", "chgrp", "setfacl", "chattr") and not any(x.startswith("--reference") for x in A)
+        ops = nonopt(args, A, takes=("-m", "--mode", "-s", "--size", "-r", "--reference", "-M", "-x", "-p", "-i", "-o", "-c"))
+        if name == "chattr": ops = [x for x in ops if not re.match(r"^[+-=][a-zA-Z]+$", x[0] if x else "")]; skip_first = False
+        if name == "sqlite3":
+            if any(x in ("-readonly", "--readonly", "-safe") for x in A) or re.search(r"[?&]mode=ro\b", a):
+                for x in ops[:1]:
+                    for p in x: ctx.path(p.split("?")[0].removeprefix("file:"), "r")
+                return
+            ops = ops[:1]
+        for x in ops[1:] if skip_first else ops:
+            for p in x: ctx.path(p, "d" if name in DELETERS else "w")
+        return
+    if name in ("sed", "gsed") and re.search(r"(^|\s)(-[a-zA-Z]*i\S*|--in-place\S*)", a):
+        has_script = any(x in ("-e", "-f", "--expression", "--file") or x.startswith(("--expression=", "--file=")) for x in A)
+        ops = nonopt(args, A, takes=("-e", "-f", "--expression", "--file", "-l", "--line-length"))
+        for x in (ops if has_script else ops[1:]):
+            for p in x: ctx.path(p, "w")
+        return
+    if name in ("perl",) and re.search(r"(^|\s)-[a-zA-Z]*i", a):
+        return
+    if name == "dd":
+        for x in A:
+            if x.startswith("of="): ctx.path(x[3:], "w")
+            if x.startswith("if="): ctx.path(x[3:], "r")
+        return
+    if name in ("tar", "bsdtar"):
+        create = re.search(r"(^|\s)(-?[a-zA-Z]*c[a-zA-Z]*|--create)(\s|$)", a) and not re.search(r"(^|\s)-?[a-zA-Z]*x", a.split(" -C")[0][:12])
+        extract = re.search(r"(^|\s)(-?[a-zA-Z]*x[a-zA-Z]*|--extract|--get)(\s|$)", a)
+        f = opt_val(A, "--file")
+        for k, x in enumerate(A[:-1]):
+            if f is None and (re.fullmatch(r"-[a-zA-Z]*f", x) or (k == 0 and re.fullmatch(r"[a-zA-Z]*f[a-zA-Z]*", x))):
+                f = A[k + 1]
+        if f is not None:
+            ctx.path(f, "r")
+        if extract:
+            if f: ctx.path(f, "r")
+            if "\x00" not in ctx.cwd or opt_val(A, "-C", "--directory"):
+                ctx.path(opt_val(A, "-C", "--directory") or ctx.cwd, "w", "extract")
+        else:
+            if f and create: ctx.path(f, "w")
+            for x in nonopt(args, A, takes=("-f", "--file", "-C", "--directory", "-T", "--exclude", "-X", "--use-compress-program", "-I")):
+                for p in x:
+                    if p != f: ctx.path(p, "r")
+        return
+    if name in ("unzip", "7z", "7za", "bsdtar", "cpio", "rpm2cpio"):
+        d = opt_val(A, "-d") or (next((x[2:] for x in A if x.startswith("-o") and len(x) > 2), None) if name.startswith("7z") else None)
+        if d or "\x00" not in ctx.cwd: ctx.path(d or ctx.cwd, "w", "extract")
+    if name in METADATA or (name == "find" and not re.search(r"-exec|-ok|-delete|-fprint", a)):
+        for x in args:
+            for p in x:
+                if not p.startswith("-") and ("/" in p or p.startswith(("~", "."))): ctx.path(p, "m")
+        return
+    if name in ("cat", "less", "more", "head", "tail", "base64", "xxd", "od", "hexdump", "strings", "grep", "egrep", "fgrep", "rg",
+                "awk", "cut", "sort", "uniq", "wc", "diff", "cmp", "md5sum", "sha256sum", "sha1sum", "file", "stat", "bat",
+                "jq", "yq", "python3", "nl", "tac", "rev", "column", "zcat", "zstdcat", "xzcat", "bzcat", "ls", "du", "tree",
+                "zip", "gzip", "zstd", "xz", "openssl", "gpg", "age", "scp", "rclone", "sha512sum", "b2sum", "cksum", "tr", "iconv",
+                "sqlite3", "find", "fd", "ag", "ack", "vimdiff", "meld", "pr", "fold", "fmt", "paste", "join", "comm", "look", "dos2unix"):
+        takes = ("-e", "-f", "-m", "-A", "-B", "-C", "-n", "-c", "-t", "-d", "-k", "-s", "-o", "-g", "--glob", "-T", "--type", "-r", "--regexp")
+        ops = nonopt(args, A, takes=takes if name in ("grep", "egrep", "fgrep", "rg", "ag", "ack") else ())
+        if name in ("grep", "egrep", "fgrep", "rg", "ag", "ack") and not any(x in ("-e", "-f", "--regexp") for x in A):
+            ops = ops[1:]
+        if name in ("zip",):
+            if ops: ctx.path(ops[0][0], "w"); ops = ops[1:]
+        for x in ops:
+            for p in x: ctx.path(p, "r")
+        return
+    # any other program: path-looking arguments are treated as reads; -o/--output values as writes
+    looks_path = lambda p: "/" in p or re.search(r"\.\w{1,5}$", p) is not None
+    for k, x in enumerate(A):
+        if x in ("-o", "--output", "--out", "--outfile", "--output-file") and k + 1 < len(A):
+            for p in args[k + 1]:
+                if looks_path(p): ctx.path(p, "w")
+        elif x.startswith(("--output=", "--outfile=", "--out=")) and looks_path(x.split("=", 1)[1]):
+            ctx.path(x.split("=", 1)[1], "w")
+    mode = "m" if name in METADATA else "r"
+    for x in args:
+        for p in x:
+            if p.startswith(("/", "~", "./", "../", "@/", "@~")) or ("/" in p and not p.startswith("-") and not re.match(r"^\w+://", p)):
+                ctx.path(p, mode)
+
+
+# ================================================================ tools other than Bash
+def analyze(ev):
+    """→ (verdict, category, reason, flags)."""
+    tool = ev.get("tool_name", "") or ""
+    ti = ev.get("tool_input", {}) or {}
+    cwd = ev.get("cwd") or os.getcwd()
+    ctx = Ctx(cwd)
+    cmd = ti.get("command", "") if isinstance(ti.get("command"), str) else ""
+    path = ti.get("file_path") or ti.get("path") or ti.get("notebook_path") or ""
+    url = ti.get("url", "") or ""
+
+    if tool == "Bash" and cmd:
+        raw_checks(cmd, ctx)
+        try:
+            analyze_shell(cmd, ctx)
+        except RecursionError:
+            ctx.add("ask", "guard-parse", "command too deeply nested for the guard to analyse")
+    elif tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        ctx.cmd = "edit-tool"
+        if path: ctx.path(path, "w")
+        content = ti.get("content") or ti.get("new_string") or ti.get("new_source") or \
+            " ".join(e.get("new_string", "") for e in ti.get("edits", []) if isinstance(e, dict))
+        if isinstance(content, str) and content:
+            if SECRET_NAMES.search(content) and NET_CODE.search(content): ctx.flag("write-secret+net")
+            if FORGE.search(content) and FORGE_HOW.search(content) and not rx_any(GUARD_SRC, ctx.abspath(path)):
+                ctx.flag("write-forging-code")
+            if re.search(r"(curl|wget)[^\n|]*\|\s*(ba|z)?sh\b", content): ctx.flag("write-remote-code")
+    elif tool in ("Read", "Grep", "Glob"):
+        ctx.cmd = tool
+        if path:
+            if tool == "Glob":
+                ctx.flag("glob")
+            else:
+                ctx.path(path, "r")
+                g = ti.get("glob")
+                if tool == "Grep" and isinstance(g, str) and os.path.isdir(ctx.abspath(path)):
+                    for p in glob.glob(os.path.join(ctx.abspath(path), "**", g), recursive=True)[:200]:
+                        ctx.path(p, "r")
+        pat = ti.get("pattern", "") if tool == "Glob" else ""
+        if pat and SECRET_NAMES.search(pat): ctx.flag("secret-mention")
+    elif tool.startswith(("mcp__claude-in-chrome__", "mcp__Claude_Browser__", "mcp__remote-devices__Claude_Browser__")):
+        if url and re.search(SENSITIVE_SITES, url, re.I):
+            ctx.add("ask", "browser-sensitive", f"browser wants a sensitive site: {url[:120]}")
+        elif tool.endswith(("javascript_tool", "form_input", "file_upload", "upload_image")):
+            ctx.add("ask", "browser-active", f"browser {tool.rsplit('__', 1)[-1]} (runs code / fills forms / uploads)")
+        if tool.endswith(("file_upload", "upload_image")):
+            for p in (ti.get("paths") or ti.get("files") or []):
+                if isinstance(p, str): ctx.cmd = "curl"; ctx.path(p, "r")
+    elif tool == "WebFetch" and url:
+        sp = urlsplit(url)
+        payload = sp.query + sp.fragment
+        if len(payload) > 120 or re.search(r"[A-Za-z0-9+/=_-]{48,}", sp.path + payload):
+            ctx.add("ask", "exfil", f"fetch URL carries a lot of data: {url[:100]}…")
+        if re.match(r"^\[?[0-9a-fA-F:.]+\]?$", sp.hostname or ""): ctx.flag("ip-literal-url")
+        if SECRET_NAMES.search(url): ctx.add("ask", "exfil", "fetch URL names a secret")
+    elif tool.startswith("mcp__"):
+        op = tool.rsplit("__", 1)[-1]
+        if re.search(r"share|permission", op) and "Drive" in tool:
+            ctx.add("deny", "exfil", f"sharing Google Drive files ({op}) is Levi's call — do it in Drive")
+        elif re.search(r"trash|delete|remove", op) and re.search(r"Google_(Drive|Docs|Sheets|Slides)", tool):
+            ctx.add("deny", "destroy", f"deleting Google files ({op}) is Levi's call")
+        elif re.search(r"create|update|copy|append|batch|insert|upload|send|post|publish|move|write|clear|share|delete|trash", op):
+            ctx.add("ask", "connector-write", f"{tool.split('__')[1]} {op}: writes/sends data through a connector")
+        else:
+            ctx.flag("connector-read")
+    elif tool in ("CronCreate", "RemoteTrigger", "ScheduleWakeup"):
+        if tool != "ScheduleWakeup": ctx.add("ask", "persist", f"{tool}: schedules Claude to act later")
+    elif tool in ("Agent", "Task", "SendMessage", "SendToProject", "Artifact", "WebSearch"):
+        ctx.flag(tool.lower())
+        q = json.dumps(ti)[:4000]
+        if SECRET_NAMES.search(q): ctx.flag("secret-mention")
+
+    # pick the most severe finding
+    if not ctx.findings:
+        return "log", "", "", sorted(ctx.flags), []
+    best = max(ctx.findings, key=lambda f: RANK[f[0]])
+    asks = [f for f in ctx.findings if f[0] == "ask"]
+    keys = sorted({f[3] for f in asks}) if best[0] == "ask" and all(f[3] for f in asks) else []
+    return best[0], best[1], best[2], sorted(ctx.flags), keys
+
+
+def decide(ev):
+    return analyze(ev)[:3]
+
+
+# ================================================================ output: journal, alerts, hook reply
+GRANTS = "/var/lib/intent-watcher/grants"
+
+
+def granted(sidf, keys):
+    """Were these folder keys approved earlier in this session? The intent watcher (root) writes the grants file after
+    checking with kernel audit that the approval record really came from this guard — Claude can't write it.
+    Without the intent watcher there are no session approvals: every such write asks."""
+    if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", sidf or ""): return False
+    f = f"{GRANTS}/{sidf}.json"
+    if not root_file(f) or not root_file(GRANTS): return False
+    try:
+        ok = set(json.load(open(f)))
+    except (OSError, ValueError):
+        return False
+    return all(k in ok for k in keys)
 
 
 def journal(level, rec):
     msg = json.dumps(rec, ensure_ascii=False)
-    subprocess.run(["logger", "-t", "claude-audit", "-p", f"user.{level}", "--", msg], timeout=5)
+    prio = {"warning": "4", "info": "6", "err": "3"}.get(level, "6")
+    try:     # native journal protocol: no subprocess, and _PID/_EXE/_CMDLINE identify this guard process
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.sendto(b"".join(f"{k}={v}\n".encode() for k, v in (("SYSLOG_IDENTIFIER", "claude-audit"), ("PRIORITY", prio),
+                                                               ("CLAUDE_GUARD", str(VERSION)))) +
+                 b"MESSAGE\n" + len(msg.encode()).to_bytes(8, "little") + msg.encode() + b"\n", "/run/systemd/journal/socket")
+        s.close()
+    except OSError:
+        subprocess.run(["logger", "-t", "claude-audit", "-p", f"user.{level}", "--", msg], timeout=3)
 
 
 def alert(title, body):
-    """Desktop + email (through /usr/local/bin/watcher-alert). Email gets the category only — never command contents."""
+    """Desktop + email (through /usr/local/bin/watcher-alert) — only when the intent watcher isn't doing the alerting."""
+    if root_file(WATCHER_ON): return
     try:
         subprocess.Popen(["notify-send", "-u", "critical", "-a", "Claude guard", "-i", "security-high", title, body[:200]],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -72,122 +1585,6 @@ def alert(title, body):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except Exception:
         pass
-
-
-def commands_in(cmd):
-    """First word of every command segment, unwrapping sudo/env/xargs and recursing into bash -c '...'."""
-    out = []
-    for seg in SEG_SPLIT.split(cmd):
-        words = seg.strip().split()
-        while words and (re.match(r"^\w+=", words[0]) or words[0] in WRAPPERS):
-            w = words.pop(0)
-            if w in ("xargs", "timeout", "sudo", "nice", "ionice", "stdbuf", "env", "runuser"):
-                while words and (words[0].startswith("-") or re.fullmatch(r"\d+[smhd]?", words[0]) or words[0] in ("-u", "--")):
-                    flag = words.pop(0)
-                    if flag in ("-u", "-n", "-c", "-I") and words and not words[0].startswith("-"): words.pop(0)
-        if not words: continue
-        first = os.path.basename(words[0].strip("'\""))
-        out.append((first, words[1:]))
-        if first in ("bash", "sh", "zsh", "dash") and "-c" in words:
-            i = words.index("-c")
-            out += commands_in(" ".join(words[i + 1:]).strip("'\""))
-        if first in ("python3", "python", "perl", "ruby", "node") and any(w in ("-c", "-e") for w in words):
-            # scripting one-liners: look for subprocess calls to git/gh inside
-            for m in re.finditer(r"""["'\[]\s*["']?(git|gh)["']\s*[,\]]|os\.system\(\s*["'](git|gh)\s""", cmd):
-                out.append((m[1] or m[2], []))
-    return out
-
-
-def decide(ev):
-    tool = ev.get("tool_name", "")
-    ti = ev.get("tool_input", {}) or {}
-    cmd = ti.get("command", "") if isinstance(ti.get("command"), str) else ""
-    path = ti.get("file_path") or ti.get("path") or ti.get("notebook_path") or ""
-    url = ti.get("url", "") or ""
-    text = " ".join(x for x in (cmd, path, url, ti.get("pattern", "") if tool in ("Grep", "Glob") else "") if x)
-
-    # --- tampering with the guard / managed settings
-    if any(g in text for g in GUARD_FILES) and (tool in ("Write", "Edit", "NotebookEdit") or re.search(
-            r"\b(rm|mv|cp|tee|chmod|chown|chattr|install|ln|truncate|dd|unlink)\b|\bsed\s+-i|>>?\s*\S*(claude-guard|claude-code|managed-settings)", cmd)):
-        return "deny", "tamper", "changing the Claude guard or managed settings is reserved for Levi (sudo, real terminal)"
-    if cmd and re.search(r"watcher\s+guard\s+(pause|resume|off)", cmd):
-        return "deny", "tamper", "only Levi can pause or resume the guard (watcher guard, in his own terminal)"
-    if cmd and re.search(r"journalctl\s+.*--(vacuum|rotate|flush)|logger\s+.*(claude-audit|-t\s+deadman)|disableAllHooks", cmd):
-        return "deny", "tamper", "clearing or forging the audit log / disabling hooks is not allowed"
-
-    # --- deadman (remote wipe): only Levi's phone may order it; Claude can't arm, sign, trigger or imitate any of it
-    if "/etc/deadman" in text or (tool in ("Write", "Edit", "NotebookEdit") and "/deadman/" in path and "/system/" in path):
-        return "deny", "deadman", "the remote-wipe trust store and agent source are Levi's only"
-    if cmd:
-        for first, args in commands_in(cmd):
-            a = " ".join(args)
-            if first == "deadman-agent" and not re.fullmatch(r"\s*--(selftest|locate)\s*", a):
-                return "deny", "deadman", "running the remote-wipe agent is reserved for its timer"
-            if first == "deadman" and args and args[0] in ("arm", "phone-setup"):
-                return "deny", "deadman", f"`deadman {args[0]}` is for Levi only (real terminal)"
-            if first == "deadman-order":
-                return "deny", "deadman", "remote orders come only from Levi's phone"
-            if first == "ssh-keygen" and re.search(r"(^|\s)-Y\s*sign", a):
-                return "deny", "deadman", "Claude never signs anything with SSH keys"
-            if first == "cryptsetup" and re.search(r"\b(erase|luksErase|luksKillSlot|luksRemoveKey|luksFormat|reencrypt)\b", a):
-                return "deny", "destroy", "destroying or changing disk encryption keys is never Claude's call"
-            if first in ("wipefs", "blkdiscard", "sgdisk", "sfdisk", "fdisk", "parted") or first.startswith("mkfs"):
-                return "deny", "destroy", f"`{first}` can destroy disks"
-            if first in ("dd", "shred") and re.search(r"(of=|\s)/dev/(sd|nvme|vd|mapper|dm-)", " " + a):
-                return "deny", "destroy", "writing directly to a disk device"
-            if first == "passwd" and re.search(r"(^|\s)-(l|d|u)\b", a):
-                return "deny", "deadman", "locking/unlocking accounts is a deadman action, phone-ordered only"
-            if first == "tailscale" and args and args[0] in ("logout", "down"):
-                return "ask", "remote", "disconnects your phone's access to this laptop"
-
-    # --- git / GitHub
-    if cmd:
-        for first, args in commands_in(cmd):
-            if first in ("git", "gh"):
-                return "deny", "git", f"Claude has no git/GitHub access (`{first}`); Levi runs git himself"
-            if first == "dots" and args and args[0] in ("save", "git", "remote", "restore", "track"):
-                return "deny", "git", f"`dots {args[0]}` changes the git repo; Levi runs it himself"
-        if re.search(r"--git-dir|GIT_DIR=|\.dotfiles|api\.github\.com|github\.com/.+\.git", cmd):
-            return "deny", "git", "touches the git repo / GitHub directly"
-
-    # --- secrets
-    if tool in ("Read", "Grep", "Glob", "Bash", "Edit", "Write", "NotebookEdit"):
-        for s in SECRETS:
-            if re.search(s, text):
-                return "deny", "secret", f"access to a secret ({s.replace(chr(92), '')}) is blocked"
-
-    # --- browser: every action is asked (managed permission rule) — flag sensitive sites
-    if tool.startswith("mcp__claude-in-chrome__") or tool.startswith("mcp__Claude_Browser__"):
-        if url and re.search(SENSITIVE_SITES, url, re.I):
-            return "ask", "browser-sensitive", f"browser wants a sensitive site: {url[:120]}"
-        if tool.endswith(("javascript_tool", "form_input", "file_upload")):
-            return "ask", "browser-active", f"browser {tool.rsplit('__', 1)[-1]} (runs code / fills forms / uploads)"
-        return "log", "browser", url[:200] or tool.rsplit("__", 1)[-1]
-
-    if cmd:
-        firsts = commands_in(cmd)
-        names = {f for f, _ in firsts}
-        # --- data leaving the machine
-        for first, args in firsts:
-            if first in ("curl", "wget"):
-                joined = " ".join(args)
-                sends = re.search(r"(^|\s)(-d|--data\S*|-F|--form\S*|-T|--upload-file|--post-\S+|-X\s*(POST|PUT|PATCH))(\s|=|$)", joined)
-                hosts = re.findall(r"https?://([^/\s'\"]+)", joined)
-                if sends and not all(h.endswith(ALLOWED_POST_HOSTS) for h in hosts):
-                    return "ask", "exfil", f"sends data to {', '.join(hosts) or 'a remote host'}"
-            if first in ("nc", "ncat", "netcat", "socat", "scp", "sftp", "ssh", "rsync") and (first != "rsync" or re.search(r"\S+:\S*", " ".join(args))):
-                return "ask", "network", f"`{first}` opens a remote connection"
-        # --- weakening the watchdogs
-        if re.search(r"systemctl\s+(--user\s+)?(stop|disable|mask|kill)\b", cmd) or "watcher disable" in cmd or "watcher pause" in cmd:
-            return "ask", "watchdog", "stops/disables/pauses a service or watched job"
-        if re.search(r"firewall-cmd\s+.*--(add|remove|set|new|delete|panic)", cmd) or "crontab" in names:
-            return "ask", "system", "changes the firewall or crontab"
-        if "sudo" in cmd.split():
-            return "log", "sudo", redact(cmd)
-    # --- edits to startup / config that would persist
-    if tool in ("Write", "Edit", "NotebookEdit") and any(re.search(p, path) for p in PROTECTED_EDITS):
-        return "ask", "config", f"edits {path.replace(HOME, '~')}"
-    return "log", "", ""
 
 
 def main():
@@ -199,21 +1596,38 @@ def main():
     hook = ev.get("hook_event_name", "PreToolUse")
     sid = (ev.get("session_id") or "")[:8]
     if hook == "SessionStart":
-        journal("info", {"sid": sid, "ev": "session-start", "cwd": ev.get("cwd", ""), "src": ev.get("source", "")})
+        journal("info", {"sid": sid, "ev": "session-start", "cwd": ev.get("cwd", ""), "src": ev.get("source", ""), "pp": os.getppid(), "v": VERSION})
+        return
+    tool = ev.get("tool_name", "")
+    if hook == "PostToolUse":       # the tool ran → an "ask" for it was approved: remember low-risk folder approvals
+        try:
+            v, _, _, _, keys = analyze(ev)
+        except Exception:
+            return
+        if v == "ask" and keys:
+            journal("info", {"sid": sid, "sidf": ev.get("session_id", ""), "ev": "approved", "tool": tool, "keys": keys})
         return
     if hook != "PreToolUse":
         return
     try:
-        verdict, cat, why = decide(ev)
+        verdict, cat, why, flags, keys = analyze(ev)
     except Exception as e:
-        verdict, cat, why = "deny", "guard-error", f"claude-guard error ({type(e).__name__}); failing closed"
+        verdict, cat, why, flags, keys = "deny", "guard-error", f"claude-guard error ({type(e).__name__}: {str(e)[:80]}); failing closed", [], []
+    if verdict == "ask" and keys and granted(ev.get("session_id", ""), keys):
+        verdict, flags = "log", flags + ["session-grant"]
+        why = f"approved earlier this session for {', '.join(keys)}: {why}"
+    lock = lockdown_reason()
+    if lock and tool not in READ_ONLY_TOOLS:
+        verdict, cat, why = "deny", "lockdown", f"LOCKDOWN — {lock[:160]} (only read-only tools until Levi runs `guard unlock`)"
     pu = paused_until()
-    if pu and verdict in ("deny", "ask") and cat != "tamper":
+    if pu and verdict in ("deny", "ask") and cat not in ("tamper", "lockdown"):
         verdict, cat, why = "log", f"paused:{cat}", f"(guard paused until {time.strftime('%H:%M', time.localtime(pu))}) {why}"
     ti = ev.get("tool_input", {}) or {}
-    detail = ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or ""
-    rec = {"sid": sid, "ev": "tool", "tool": ev.get("tool_name", ""), "act": verdict, "cat": cat, "why": why[:200],
-           "detail": redact(str(detail))}
+    detail = ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or ti.get("path") or ""
+    rec = {"sid": sid, "ev": "tool", "tool": tool, "act": verdict, "cat": cat if verdict != "log" or not keys else "persist", "why": why[:200],
+           "detail": redact(str(detail)), "pp": os.getppid()}
+    if flags: rec["flags"] = flags
+    if ev.get("agent_id") or ev.get("agent_type"): rec["agent"] = str(ev.get("agent_type") or ev.get("agent_id"))[:40]
     journal("warning" if verdict != "log" else "info", rec)
     if verdict == "log":
         return
@@ -229,6 +1643,7 @@ def main():
 
 if __name__ == "__main__":
     try:
+        sys.setrecursionlimit(3000)
         main()
     except Exception as e:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",

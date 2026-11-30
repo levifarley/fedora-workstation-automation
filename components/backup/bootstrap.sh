@@ -68,6 +68,8 @@ else
         [[ "$err" =~ client.secret|invalid_client ]] && die "Google rejected the client ID/secret (see above): re-check them"
         die "no login token came back (closed too early? try option 2)"
     fi
+    # replacing a revoked/expired login is the same as a first login: drop the old remote first
+    sudo rclone --config "$RC" config delete gdrive >/dev/null 2>&1
     sudo rclone --config "$RC" config create gdrive drive scope=drive client_id "$cid" client_secret "$csec" token "$tok" >/dev/null &&
         sudo chmod 600 "$RC" || die "couldn't save the login"
     unset tok csec
@@ -78,13 +80,13 @@ else
 fi
 
 step "3/6 Backup password"
-if sudo test -s "$PW" && R cat config >/dev/null 2>&1; then
+if sudo test -s "$PW" && R cat config --no-cache >/dev/null 2>&1; then
     ok "already set, and it opens the repository"
 else
     for try in 1 2 3; do
         read -rsp "  Backup (restic) password from your password manager (hidden): " pw; echo
         printf '%s' "$pw" | sudo sh -c "umask 077; cat > $PW"; unset pw
-        R cat config >/dev/null 2>&1 && { ok "the password opens the repository"; break; }
+        R cat config --no-cache >/dev/null 2>&1 && { ok "the password opens the repository"; break; }
         echo "${Y}  That password doesn't open the repository.${N}"; sudo rm -f "$PW"
         [ $try = 3 ] && die "3 wrong tries"
     done

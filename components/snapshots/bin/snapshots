@@ -206,6 +206,10 @@ def cmd_rollback(n, yes):
 
 def main():
     a = sys.argv[1:]
+    app = os.path.expanduser("~/.local/lib/levi/apps.py")
+    # interactive view: bare `snapshots` in a terminal, or `snapshots ui` (plain everywhere else; TUI=0 forces plain)
+    if os.path.exists(app) and (a[:1] == ["ui"] or (not a and sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TUI", "1") != "0")):
+        os.execvp("python3", ["python3", "-I", app, "snapshots"])
     cmd = a[0] if a else "list"
     try:
         if cmd in ("list", "ls"): cmd_list()

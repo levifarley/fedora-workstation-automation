@@ -95,8 +95,15 @@ def root_free_space():
 
 @test("system")
 def reboot_not_pending():
+    # A fresh flag is normal right after a nightly update (verify runs seconds later): only fail if put off > 3 days.
     f = f"{HOME}/.local/state/update/reboot-needed"
-    return ok(not os.path.exists(f), "reboot recommended: " + (open(f).read().strip() if os.path.exists(f) else ""), "none pending")
+    if not os.path.exists(f):
+        return "none pending"
+    why = open(f).read().strip()
+    age_h = (time.time() - os.path.getmtime(f)) / 3600
+    if age_h < 72:
+        raise Skip(f"reboot recommended ({age_h:.0f}h ago, fails after 3 days): {why}")
+    raise AssertionError(f"reboot pending for {age_h/24:.0f} days: {why}")
 
 # ------------------------------------------------------------------ nvidia
 def drv(): return run(["rpm", "-q", "--qf", "%{VERSION}", "xorg-x11-drv-nvidia"]).stdout.strip()
@@ -124,9 +131,10 @@ def gpu_responds():
 @test("automation")
 def watcher_healthy():
     r = run([f"{HOME}/.local/bin/watcher", "check"], timeout=60)
-    # ignore the "tests" job's own result (this suite) and info lines
+    # ignore the jobs that RUN this suite ("tests" weekly, "verify" nightly: their result is this suite's result, so
+    # counting it made verify fail forever because verify had failed, 2026-11-29) and info lines
     lines = [l.strip() for l in r.stdout.splitlines() if l.strip() and "ℹ" not in l
-             and not re.search(r"\btests:", l) and not l.startswith(("-", "    "))]
+             and not re.search(r"\b(tests|verify):", l) and not l.startswith(("-", "    "))]
     return ok(not lines, "; ".join(lines)[:300], "watcher check clean")
 
 @test("automation")
@@ -441,6 +449,71 @@ def claude_activity_is_audited():
     n = len(run(["journalctl", "-t", "claude-audit", "--since", "-24h", "-o", "cat", "--no-pager"]).stdout.splitlines())
     return ok(n > 0, "Claude Code was used in the last 24h but nothing reached the audit log — hooks may be disabled",
               f"{n} audited actions in 24h")
+
+@test("security")
+def claude_guard_v2_settings():
+    """Managed settings since 2026-11-30: approvals hook (PostToolUse) + bypass mode disabled."""
+    ms = "/etc/claude-code/managed-settings.json"
+    if not os.path.exists(ms): raise Skip("guard not installed")
+    j = json.load(open(ms))
+    probs = []
+    if (j.get("permissions") or {}).get("disableBypassPermissionsMode") != "disable": probs.append("bypass-permissions mode not disabled")
+    if not j.get("hooks", {}).get("PostToolUse"): probs.append("no PostToolUse hook (session approvals won't work)")
+    return ok(not probs, "; ".join(probs) + " — install ~/.config/claude-guard (see ~/.local/state/guard-v2 if pending)",
+              "bypass mode off, approvals hook on")
+
+@test("automation")
+def installer_smoke_test_recent():
+    """The weekly throwaway-VM test (rehearsal smoke): current sources install on a fresh Fedora and pass their selftests."""
+    f = f"{HOME}/.local/state/rehearsal/smoke.txt"
+    if not os.path.exists(f): raise Skip("never run yet (rehearsal smoke · weekly Sun 14:00)")
+    first = open(f).readline().strip()
+    age = (time.time() - os.path.getmtime(f)) / 86400
+    if first.startswith("FAILED"): raise AssertionError(first + " — details: ~/.local/state/rehearsal/smoke.log")
+    return ok(age <= 8, f"last installer smoke test is {age:.0f} days old (rehearsal smoke)", first[:110])
+
+@test("security")
+def ui_layer_copies_match():
+    """The interactive look is one module (~/.local/lib/levi/tui.py); the root console (`guard`) carries a copy because
+    root must not import Levi's files. They must stay identical."""
+    src, prog = f"{HOME}/.local/lib/levi/tui.py", "/usr/local/bin/intent"
+    if not os.path.exists(src) or not os.path.exists(prog): raise Skip("tui module or guard console not installed")
+    def block(t):
+        a, b = t.find("\n# ---- tui copy (keep"), t.find("\n# ---- end tui copy")
+        return t[a:b] if a >= 0 and b > a else None
+    s, p = block(open(src).read()), block(open(prog).read())
+    if p is None: raise AssertionError("the installed guard console has no tui copy")
+    return ok(s == p, "guard console's UI copy differs from ~/.local/lib/levi/tui.py — re-embed it and reinstall the watcher",
+              "watcher + guard console share the same UI layer")
+
+@test("security")
+def intent_watcher_running():
+    """The root intent watcher: running, heartbeat fresh, fed by kernel audit, unmodified, deciding correctly."""
+    prog, src = "/usr/local/bin/intent", f"{HOME}/.config/intent-watcher/intent"
+    if not os.path.exists(prog): raise Skip("intent watcher not installed (~/.config/intent-watcher/install.sh)")
+    probs = []
+    st = os.stat(prog)
+    if st.st_uid != 0 or st.st_mode & 0o022: probs.append(f"{prog} not root-owned/read-only")
+    if run(["systemctl", "is-active", "intent-watcher"]).stdout.strip() != "active": probs.append("intent-watcher.service not running")
+    try:
+        hb = int(open("/var/lib/intent-watcher/heartbeat").read())
+        if time.time() - hb > 900: probs.append(f"no heartbeat for {int((time.time() - hb) / 60)} min")
+    except (OSError, ValueError):
+        probs.append("no heartbeat file")
+    try:
+        import sqlite3
+        c = sqlite3.connect("file:/var/lib/intent-watcher/events.db?mode=ro", uri=True, timeout=5)
+        al = c.execute("select v from kv where k='audit_last'").fetchone()
+        if not al or time.time() - int(al[0]) > 7200:
+            probs.append("no kernel audit events for 2h+ — auditing isn't feeding it (sudo auditctl -l | grep iw_)")
+    except Exception as e:
+        probs.append(f"database unreadable ({type(e).__name__})")
+    if os.path.exists(src) and open(src, "rb").read() != open(prog, "rb").read():
+        probs.append("installed guard console differs from ~/.config/intent-watcher (guard changes, then install.sh)")
+    r = run(["python3", "-I", f"{HOME}/.config/intent-watcher/selftest.py", prog], timeout=60)
+    if r.returncode != 0: probs.append("selftest: " + r.stdout.strip()[-200:])
+    lock = os.path.exists("/etc/claude-code/lockdown")
+    return ok(not probs, "; ".join(probs), "running, audit-fed, selftest OK" + (" — Claude is in LOCKDOWN (intent unlock)" if lock else ""))
 
 # ------------------------------------------------------------------ disks
 @test("disks")

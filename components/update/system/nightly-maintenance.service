@@ -10,9 +10,10 @@ After=network-online.target
 [Service]
 ExecCondition=/usr/local/bin/watcher-gate nightly
 Type=oneshot
-# Sequential: if the backup fails, the update never runs
-ExecStart=/usr/bin/systemctl start system-backup.service
-ExecStart=/usr/bin/systemctl start system-update.service
+# Sequential: if the backup fails, the update never runs. start-and-wait (not `systemctl start`) because an update that
+# upgrades systemd re-executes it, which drops systemctl's connection and faked a failure on 2026-11-29.
+ExecStart=/usr/local/bin/start-and-wait system-backup.service
+ExecStart=/usr/local/bin/start-and-wait system-update.service
 # Step 3: verify + auto-fix ALWAYS runs, even if backup/update failed (skips itself when nightly is paused)
 ExecStopPost=/usr/bin/systemctl start --no-block watcher-verify.service
 TimeoutStartSec=12h

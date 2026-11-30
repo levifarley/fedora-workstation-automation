@@ -2,18 +2,23 @@
 # leakcheck.sh: fail (exit 1) if anything personal or secret is in the repo's files. Run before every commit/push.
 # Checks: this machine's private values (tools/private-values.sh) + generic secret/PII patterns.
 set -uo pipefail
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# resolve symlinks: this runs as .git/hooks/pre-commit (a symlink), and dirname of the link would be .git/hooks
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 cd "$REPO"
 files=$(find . -type f -not -path './.git/*' -not -path './tools/*' -not -name '*.png')
 bad=0
 
+# never pass silently because the private-value list couldn't be built
+[ -x "$REPO/tools/private-values.sh" ] || { echo "✘ leak check can't run: $REPO/tools/private-values.sh missing"; exit 1; }
+privs=$("$REPO/tools/private-values.sh") || { echo "✘ leak check can't run: private-values.sh failed"; exit 1; }
+[ -n "$privs" ] || { echo "✘ leak check can't run: no private values found to check against"; exit 1; }
 while IFS=$'\t' read -r lit _; do
     [ -n "$lit" ] || continue
     hits=$(grep -rlIiF -- "$lit" $files 2>/dev/null)
     if [ -n "$hits" ]; then
         bad=1; echo "✘ private value (${#lit} chars, starts '${lit:0:3}…') found in:"; sed 's/^/     /' <<<"$hits"
     fi
-done < <("$REPO/tools/private-values.sh")
+done <<<"$privs"
 
 declare -A PATTERNS=(
     [personal email]='[A-Za-z0-9._%+-]+@(gmail|googlemail|outlook|hotmail|yahoo|icloud|proton)\.(com|me)'

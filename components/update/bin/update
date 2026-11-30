@@ -26,6 +26,7 @@ run_unit() {
 }
 
 case "${1:-now}" in
+    ui|menu) exec python3 -I "$HOME/.local/lib/levi/apps.py" update ;;     # interactive view (bare `update` still RUNS one)
     now|run) run_unit ;;
     --backup|full)
         "$HOME/.local/bin/backup" now || { echo "${R}Backup failed — not updating.${N}"; exit 1; }

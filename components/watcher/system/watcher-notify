@@ -18,6 +18,14 @@ if [ "$(id -u)" -eq 0 ]; then
 else
     send
 fi
-# Email (only the job name and time are sent) — through the one central sender
-/usr/local/bin/watcher-alert "$title" "$body" || echo "email alert failed"
-echo "$title"
+# Email (only the job name and time are sent). When the intent watcher runs, job failures go into its 19:00 digest
+# instead (one email a day, before the next nightly run); without it (e.g. right after a reinstall) they're emailed
+# immediately through the central sender, as before.
+if [ -f /etc/intent-watcher/enabled ] && [ "$(stat -c %u /etc/intent-watcher/enabled)" = 0 ] && systemctl is-active --quiet intent-watcher; then
+    scope=$([ "$(id -u)" -eq 0 ] && echo system || echo user)
+    logger -t watcher-notify -- "job-failed unit=$unit scope=$scope"
+    echo "$title (goes in the 19:00 digest)"
+else
+    /usr/local/bin/watcher-alert "$title" "$body" || echo "email alert failed"
+    echo "$title"
+fi

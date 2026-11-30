@@ -39,7 +39,8 @@ if ! sudo test -s "$C/restic-password"; then
     echo "    ${B}$(sudo cat "$C/restic-password")${N}"; echo
     [ -t 0 ] && read -rp "Press Enter once you've saved it... "
 fi
-sudo env -C / "$SB" restic cat config >/dev/null 2>&1 || {
+# --no-cache: really ask Drive (a cached config once made this pass while the Drive login was already revoked)
+sudo env -C / "$SB" restic cat config --no-cache >/dev/null 2>&1 || {
     if sudo env -C / bash -c "source $C/env && rclone lsf --max-depth 1 \"\$RCLONE_REMOTE_DIR\"" 2>/dev/null | grep -qx 'restic/'; then
         echo "${R}The Drive repository exists but won't open with $C/restic-password. Nothing deleted; fix the password first.${N}"; exit 1
     fi

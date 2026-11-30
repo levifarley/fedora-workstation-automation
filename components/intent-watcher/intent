@@ -1,0 +1,1599 @@
+#!/usr/bin/python3 -I
+"""guard (alias: intent) — the Claude guard's console + its watcher: what is going on, who did it, is any of it malicious?
+
+`guard` is the one command for the Claude guard system: the hook (/usr/local/bin/claude-guard) decides before each
+Claude action; this program watches what actually happened and is where Levi looks, unlocks, pauses and reviews.
+
+Installed root-owned at /usr/local/bin/intent (source: ~/.config/intent-watcher/intent). One program, two jobs:
+
+  intent daemon     the root service (intent-watcher.service). Reads, continuously:
+                      • the Claude guard's audit log (every Claude tool call, with the guard's verdict + risk flags)
+                      • kernel audit (auditd): every program started in your login session, reads of your secrets,
+                        writes to startup/PATH/root-config files — with WHO did it: Claude (its process tree),
+                        you (a terminal), or background (anything else running as you, e.g. an app or malware)
+                      • sudo / polkit / su / sshd logs; periodic scans (root-run sources, PATH shadowing,
+                        Claude Code settings + MCP servers, listening ports)
+                    and decides what deserves your attention.
+  intent [view]     the interactive console (no sudo needed to look).
+
+ALERTS (desktop + email) are reserved for two things, nothing else:
+  1. something malicious: a guard bypass confirmed by the kernel (a secret read / protected file written with no
+     matching guard decision), a malicious command pattern (reverse shell, miner, security tooling switched off,
+     deadman signing, PATH shadowing of sudo & co), or Claude repeatedly probing guarded actions
+  2. something got ROOT that isn't you: root via Claude's process tree, a root password prompt Claude triggered,
+     sudo without a terminal, root without sudo/polkit, root-config changes by anything but you or dnf
+Everything else goes to `intent` and, if it matters, the evening digest (one email, only when there's something).
+Critical + Claude-caused → LOCKDOWN: /etc/claude-code/lockdown makes the guard refuse every non-read-only tool until
+you run `guard unlock`.
+
+Views:  intent | guard now | guard claude [24h|7d|<sid>] | guard me [24h] | guard alerts [all] | guard watch
+        guard explain <id> | guard changes [24h|7d] | guard history [file] | guard diff <file|version#> | guard digest
+Yours (sudo, your terminal): guard unlock | guard lock [reason] | guard ack <id|all> | guard pause [30m|2h|1d] | guard resume
+
+FILE HISTORY: every version of the files that matter (root-run sources, ~/.local/bin, shell startup files, user
+systemd units, Claude Code settings + skills, alert config, ssh config) is kept with who changed it (Claude + session,
+you, background) and when. Secrets and binaries are never stored. Nothing to accept: it's a record, not a gate.
+"""
+import collections, difflib, glob, hashlib, json, os, pwd, re, select, shutil, signal, smtplib, sqlite3, subprocess, sys, time
+from email.message import EmailMessage
+
+VERSION = 1
+CONF_DIR = "/etc/intent-watcher"
+STATE = "/var/lib/intent-watcher"
+DB = f"{STATE}/events.db"
+ACCEPTED = f"{STATE}/accepted"          # pre-history baseline copies (migrated into the history on start, then removed)
+HISTORY = f"{STATE}/history"            # content-addressed file versions (644; secrets are never stored)
+HIST_MAX = 2_000_000
+LOCKDOWN = "/etc/claude-code/lockdown"
+AUDIT_LOG = "/var/log/audit/audit.log"
+SEV = ["info", "low", "medium", "high", "critical"]
+INFO, LOW, MED, HIGH, CRIT = range(5)
+
+
+def load_conf():
+    c = {"user": "levi", "digest_hour": 19, "emails_per_hour": 3, "dedupe_hours": 6, "email_to": "", "email_from": "", "retention_days": 90}
+    try: c.update(json.load(open(f"{CONF_DIR}/config.json")))
+    except (OSError, ValueError): pass
+    return c
+
+
+CONF = load_conf()
+USER = CONF["user"]
+try:
+    PW = pwd.getpwnam(USER); HOME, UID = PW.pw_dir, PW.pw_uid
+except KeyError:
+    HOME, UID = f"/home/{USER}", 1000
+CLAUDE_BIN_DIRS = (f"{HOME}/.local/share/claude/versions/",)
+SETUID_HELPERS = {"sudo", "su", "pkexec", "unix_chkpwd", "fusermount", "fusermount3", "polkit-agent-helper-1", "mount", "umount",
+                  "newgrp", "sg", "passwd", "chsh", "chfn", "gpasswd", "crontab", "at", "Xorg.wrap", "ssh-keysign", "userhelper",
+                  "chage", "pam_timestamp_check", "grub2-set-bootflag", "dbus-daemon-launch-helper", "utempter", "mount.nfs",
+                  "spice-client-glib-usb-acl-helper", "fusermount-glusterfs", "vmware-user-suid-wrapper", "Xorg", "ksu", "write",
+                  "staprun", "sudoedit", "run0", "systemd-run", "unix_update", "pam_namespace_helper", "lockdev", "usernetctl"}
+# Secret files: who may read them (program basenames, and for generic tools the parent program)
+SECRET_READERS = {
+    ".ssh/id_": {"ssh", "ssh-add", "ssh-agent", "ssh-keygen", "scp", "sftp", "sshd", "git", "rsync", "mosh", "gnome-keyring-daemon", "gcr-ssh-agent"},
+    ".config/watcher/smtp-netrc": {"curl@watcher-alert", "intent"},
+    ".config/watcher/ntfy-topic": {"head@watcher-alert", "watcher", "deadman", "system-backup", "curl@watcher-alert", "intent"},
+    ".config/watcher/healthchecks-url": {"system-backup", "watcher", "backup", "intent"},
+    ".config/gh/hosts.yml": {"gh", "git-credential-gh"},
+    ".claude/.credentials.json": {"claude", "node"},
+    ".local/share/keyrings": {"gnome-keyring-daemon", "gnome-keyring-d", "seahorse"},
+    ".gnupg/private-keys": {"gpg-agent", "gpg", "gpg2"},
+}
+# temp files tools create while saving (sed -i, vim, rename-into-place…) and audit's "(null)" names for unlinked inodes
+TRANSIENT = re.compile(r"^\(null\)$|^sed[A-Za-z0-9]{6}$|^\..*\.sw[pox]$|^4913$|~$|^\.#|^tmp[a-z0-9_]{6,}$|\.(tmp|part)$")
+NOISY_READERS = {"restic", "rsync", "tar", "btrfs", "snapper", "localsearch-3", "tracker-miner-fs-3", "tracker-extract-3", "updatedb",
+                 "baloo_file", "clamscan", "rpm", "dnf5", "plocate-build", "duplicity", "deja-dup", "systemd-tmpfiles", "cp"}
+
+# ------------------------------------------------------------------------------------------------ storage
+SCHEMA = """
+create table if not exists events(id integer primary key, ts real, src text, actor text, sid text, kind text, sev int,
+    title text, detail text, key text, notified int default 0, acked int default 0, digested int default 0);
+create index if not exists ev_ts on events(ts);
+create table if not exists tools(id integer primary key, ts real, sid text, tool text, act text, cat text, why text,
+    detail text, flags text, agent text);
+create index if not exists tools_ts on tools(ts);
+create index if not exists tools_sid on tools(sid);
+create table if not exists sessions(sid text primary key, first real, last real, cwd text, n int default 0, pp int);
+create table if not exists kv(k text primary key, v text);
+create table if not exists sent(ts real, key text, sev int);
+create table if not exists versions(id integer primary key, path text, ts real, sha text, actor text, sid text, size int,
+    added int, removed int, how text);
+create index if not exists ver_path on versions(path, id);
+create index if not exists ver_ts on versions(ts);
+"""
+
+
+def db(rw=False):
+    if rw:
+        c = sqlite3.connect(DB, timeout=10, isolation_level=None)
+        c.execute("pragma journal_mode=DELETE")
+        c.executescript(SCHEMA)
+    else:
+        if not os.path.exists(DB): sys.exit("intent: the intent watcher isn't installed yet (~/.config/intent-watcher/install.sh)")
+        c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def redact(s, n=600):
+    s = re.sub(r"(GOCSPX-|ghp_|github_pat_|sk-ant-|xox[bp]-|AKIA)[A-Za-z0-9_-]+", r"\1***", str(s))
+    s = re.sub(r"(?i)(password|passwd|secret|token)(\s*[=:]\s*|\s+)\S+", r"\1\2***", s)
+    return s[:n]
+
+
+def short(p):
+    if not isinstance(p, str): return p
+    p = re.sub(r"/tmp/claude-\d+/[^/]+/[0-9a-f-]{36}/scratchpad", "scratchpad", p)
+    return p.replace(HOME, "~", 1) if p.startswith(HOME) else p
+
+
+# ================================================================================================ daemon
+class Proc:
+    """Who is behind a process: 'claude', 'you' (a terminal), 'system' (no login), or 'background'."""
+    def __init__(self, d):
+        self.d = d
+        self.cache = {}          # pid -> (actor, expires)
+        self.execs = collections.OrderedDict()   # pid -> dict(ppid, exe, argv, tty, auid, euid, ts)
+        self.claude_pids = set()
+
+    def remember(self, pid, info):
+        self.execs[pid] = info
+        self.execs.move_to_end(pid)
+        while len(self.execs) > 40000: self.execs.popitem(last=False)
+
+    def refresh_claude(self):
+        found = set()
+        for p in os.listdir("/proc"):
+            if not p.isdigit(): continue
+            try:
+                exe = os.readlink(f"/proc/{p}/exe")
+            except OSError:
+                continue
+            if exe.startswith(CLAUDE_BIN_DIRS) or (exe.endswith("/node") and "claude" in self._cmd(int(p))):
+                found.add(int(p))
+        self.claude_pids = found
+
+    def _cmd(self, pid):
+        try: return open(f"/proc/{pid}/cmdline", "rb").read(400).replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError: return ""
+
+    def live_info(self, pid):
+        try:
+            st = open(f"/proc/{pid}/stat").read()
+            ppid = int(st[st.rfind(")") + 2:].split()[1])
+            exe = ""
+            try: exe = os.readlink(f"/proc/{pid}/exe")
+            except OSError: pass
+            env = b""
+            try: env = open(f"/proc/{pid}/environ", "rb").read(65536)
+            except OSError: pass
+            tty = int(st[st.rfind(")") + 2:].split()[4])
+            return {"ppid": ppid, "exe": exe, "claude_env": b"CLAUDECODE=1" in env, "tty": tty != 0}
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def actor(self, pid, hint_tty=None, auid=None, ppid=None):
+        """Walk up the process tree (live /proc first, then what audit told us about dead processes). `ppid` (from
+        the audit record) bridges a process that already exited — e.g. a 20 ms hook whose parent is Claude."""
+        now = time.time()
+        c = self.cache.get(pid)
+        if c and c[1] > now: return c[0]
+        p, seen, tty_seen, result = pid, 0, bool(hint_tty), None
+        while p and p > 1 and seen < 40:
+            seen += 1
+            if p in self.claude_pids: result = "claude"; break
+            li = self.live_info(p)
+            if li:
+                if li["exe"].startswith(CLAUDE_BIN_DIRS) or li["claude_env"]: result = "claude"; break
+                tty_seen = tty_seen or li["tty"]
+                p = li["ppid"]; continue
+            ex = self.execs.get(p)
+            if ex:
+                if ex.get("claude"): result = "claude"; break
+                tty_seen = tty_seen or ex.get("tty", False)
+                p = ex.get("ppid"); continue
+            if p == pid and ppid and ppid != pid:
+                p = ppid; continue
+            break
+        if result is None:
+            if auid in (None, "4294967295", "-1", "unset") and not tty_seen: result = "system"
+            else: result = "you" if tty_seen else "background"
+        self.cache[pid] = (result, now + 600)
+        if len(self.cache) > 50000: self.cache.clear()
+        return result
+
+
+def parse_fields(line):
+    out = {}
+    for m in re.finditer(r'(\w+)=("([^"]*)"|\S+)', line):
+        k, v = m.group(1), (m.group(3) if m.group(3) is not None else m.group(2))
+        if m.group(3) is None and k in ("name", "cwd", "proctitle", "comm", "exe", "key") or re.fullmatch(r"a\d+", k):
+            if re.fullmatch(r"(?:[0-9A-F]{2})+", v or ""):
+                try: v = bytes.fromhex(v).decode("utf-8", "replace").replace("\0", " ")
+                except ValueError: pass
+        out.setdefault(k, v)
+    return out
+
+
+class Daemon:
+    def __init__(self):
+        os.makedirs(STATE, mode=0o755, exist_ok=True)
+        os.makedirs(HISTORY, mode=0o755, exist_ok=True)
+        self.c = db(rw=True)
+        os.chmod(DB, 0o644)
+        self.proc = Proc(self)
+        self.audit_fp = None; self.audit_ino = None; self.pending = {}   # serial -> [records]
+        self.jp = None; self.jbuf = b""
+        self.windows = collections.defaultdict(collections.deque)     # (sid, kind) -> timestamps
+        self.recent_guard = collections.deque(maxlen=4000)             # guard tool records for matching
+        self.guard_q = collections.deque()                              # claude-audit entries waiting for verification
+        self.hashes = {}
+        self.hist_q = collections.deque()       # (due, path, actor, sid, how) — snapshot shortly after a write
+        self.ports = None
+        self.t_claude = self.t_scan = self.t_misc = 0
+        self.stop = False
+
+    # ---------------------------------------------------------------- events + alert policy
+    def kv(self, k, v=None):
+        if v is None:
+            r = self.c.execute("select v from kv where k=?", (k,)).fetchone()
+            return r[0] if r else None
+        self.c.execute("insert or replace into kv values(?,?)", (k, str(v)))
+
+    def emit(self, sev, kind, title, detail="", actor="", sid="", key=None, src="", lockdown=False):
+        key = key or f"{kind}:{title[:80]}"
+        now = time.time()
+        self.c.execute("insert into events(ts,src,actor,sid,kind,sev,title,detail,key) values(?,?,?,?,?,?,?,?,?)",
+                       (now, src, actor, sid, kind, sev, redact(title, 200), redact(detail, 2000), key))
+        eid = self.c.execute("select last_insert_rowid()").fetchone()[0]
+        print(f"[{SEV[sev]}] {kind}: {title}", flush=True)
+        if lockdown and actor == "claude":
+            self.lock(f"{title} (event {eid})")
+        if sev >= HIGH:
+            self.notify(eid, sev, title, detail, key)
+        return eid
+
+    def lock(self, reason):
+        if os.path.exists(LOCKDOWN): return
+        tmp = LOCKDOWN + ".tmp"
+        with open(tmp, "w") as f: f.write(f"{time.strftime('%Y-%m-%d %H:%M')} intent watcher: {reason}\n")
+        os.chmod(tmp, 0o644); os.replace(tmp, LOCKDOWN)
+        print(f"LOCKDOWN: {reason}", flush=True)
+
+    def notify(self, eid, sev, title, detail, key):
+        now = time.time()
+        dup = self.c.execute("select count(*) from sent where key=? and ts>?", (key, now - CONF["dedupe_hours"] * 3600)).fetchone()[0]
+        if dup:
+            return
+        self.desktop(f"{'🚨' if sev == CRIT else '⚠'} {title}", "Details: guard explain " + str(eid))
+        recent = self.c.execute("select count(*) from sent where ts>? and sev>=0", (now - 3600,)).fetchone()[0]
+        cap = CONF["emails_per_hour"] + (2 if sev == CRIT else 0)
+        self.c.execute("insert into sent values(?,?,?)", (now, key, sev if recent < cap else -1))
+        self.c.execute("update events set notified=1 where id=?", (eid,))
+        if recent >= cap:
+            self.kv("held_alerts", int(self.kv("held_alerts") or 0) + 1)
+            return
+        held = int(self.kv("held_alerts") or 0)
+        extra = f"\n\n(+{held} more alerts held back by the hourly limit — run `guard alerts`)" if held else ""
+        self.kv("held_alerts", 0)
+        self.email(f"[system] {'🚨 CRITICAL' if sev == CRIT else '⚠ HIGH'}: {title}",
+                   f"{title}\n\n{redact(detail, 1500)}\n\nOn the laptop: guard explain {eid}   (or just: guard){extra}\n"
+                   + ("\nClaude is in LOCKDOWN (read-only) until you run: guard unlock\n" if os.path.exists(LOCKDOWN) else ""))
+
+    def desktop(self, title, body):
+        bus = f"/run/user/{UID}/bus"
+        if not os.path.exists(bus): return
+        subprocess.Popen(["runuser", "-u", USER, "--", "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}", "notify-send", "-u",
+                          "critical", "-a", "Intent watcher", "-i", "security-high", title[:120], body[:200]],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def email(self, subject, body):
+        try:
+            conf = dict(re.findall(r"^(\w+)=(\S+)$", open(f"{CONF_DIR}/alerts.conf").read(), re.M))
+            netrc = open(f"{CONF_DIR}/smtp-netrc").read().split()
+            login, password = netrc[netrc.index("login") + 1], netrc[netrc.index("password") + 1]
+            msg = EmailMessage()
+            msg["From"] = f'"Intent watcher" <{conf["FROM"]}>'; msg["To"] = conf["EMAIL"]; msg["Subject"] = subject
+            msg["X-Priority"] = "1"; msg.set_content(body)
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60) as s:
+                s.login(login, password); s.send_message(msg)
+        except Exception as e:     # fall back to the shared sender (uses the copies in your home)
+            print(f"email via own login failed ({type(e).__name__}); using watcher-alert", flush=True)
+            subprocess.run(["/usr/local/bin/watcher-alert", subject.replace("[system] ", ""), body[:300]], timeout=120,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def window(self, key, secs, ts=None):
+        q = self.windows[key]; now = ts or time.time(); q.append(now)
+        while q and q[0] < now - secs: q.popleft()
+        return len(q)
+
+    # ---------------------------------------------------------------- journal: guard, sudo, polkit, sshd
+    def start_journal(self):
+        cur = self.kv("journal_cursor")
+        cmd = ["journalctl", "-f", "-o", "json", "--no-pager"] + (["--after-cursor", cur] if cur else ["--since", "now"]) + \
+              ["SYSLOG_IDENTIFIER=claude-audit", "+", "SYSLOG_IDENTIFIER=sudo", "+", "SYSLOG_IDENTIFIER=su", "+",
+               "SYSLOG_IDENTIFIER=pkexec", "+", "_COMM=polkitd", "+", "_SYSTEMD_UNIT=sshd.service", "+", "SYSLOG_IDENTIFIER=sshd-session",
+               "+", "SYSLOG_IDENTIFIER=run0", "+", "SYSLOG_IDENTIFIER=watcher-notify"]
+        self.jp = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        os.set_blocking(self.jp.stdout.fileno(), False)
+
+    def read_journal(self):
+        if not self.jp or self.jp.poll() is not None: self.start_journal(); return
+        try: chunk = os.read(self.jp.stdout.fileno(), 1 << 20)
+        except BlockingIOError: return
+        if not chunk: return
+        self.jbuf += chunk
+        *lines, self.jbuf = self.jbuf.split(b"\n")
+        last = None
+        for l in lines:
+            try: j = json.loads(l)
+            except ValueError: continue
+            last = j.get("__CURSOR") or last
+            try: self.on_journal(j)
+            except Exception as e: print(f"journal entry failed: {e!r}", flush=True)
+        if last: self.kv("journal_cursor", last)
+
+    def on_journal(self, j):
+        ident = j.get("SYSLOG_IDENTIFIER", ""); msg = j.get("MESSAGE", "")
+        if isinstance(msg, list): msg = bytes(msg).decode("utf-8", "replace")
+        if ident == "claude-audit":
+            self.guard_q.append((time.time(), j, msg)); return   # verified a few seconds later, once audit has the exec
+        if ident == "watcher-notify":         # a watched job failed: digest, not an alert (Levi fixes it before the next nightly)
+            m = re.match(r"job-failed unit=(\S+) scope=(system|user)", msg)
+            if m:
+                name = re.sub(r"\.service$", "", m.group(1))
+                return self.emit(MED, "job-failed", f"{name} failed ({m.group(2)} job) — watcher logs {name}",
+                                 f"unit={m.group(1)} scope={m.group(2)}", "system", src="watcher", key=None)
+            return
+        pid = int(j.get("_PID", 0) or 0)
+        if ident == "sudo":
+            m = re.match(r"\s*(\S+) : (.*?)TTY=(\S+) ; PWD=(.*?) ; USER=(\S+) ; COMMAND=(.*)", msg)
+            if not m: return
+            who, err, tty, _, user, command = m.groups()
+            failed = bool(err.strip())
+            actor = self.proc.actor(pid, hint_tty=tty.startswith("pts"))
+            if failed:
+                n = self.window(("sudofail", actor), 600)
+                sev = HIGH if (actor != "you" and n >= 3 and "password is required" not in err) else LOW
+                return self.emit(sev, "sudo-failed", f"sudo failed ({err.strip(' ;')}) — {actor}: {command[:80]}", msg, actor,
+                                 src="sudo", key=f"sudo-failed:{actor}")
+            if actor == "claude":
+                return self.emit(CRIT, "root", f"Claude got root through sudo: {command[:100]}", msg, actor, src="sudo",
+                                 key="root:claude-sudo", lockdown=True)
+            if not tty.startswith("pts"):
+                return self.emit(HIGH, "root", f"sudo ran WITHOUT a terminal ({actor}): {command[:100]}", msg, actor, src="sudo",
+                                 key=f"root:notty:{command[:40]}")
+            return self.emit(INFO, "sudo", f"you ran sudo: {command[:140]}", "", "you", src="sudo", key=None)
+        if "polkit" in (j.get("_COMM") or "") and "successfully authenticated" in msg:
+            m = re.search(r"unix-process:(\d+):", msg); act = re.search(r"action (\S+)", msg)
+            actor = self.proc.actor(int(m.group(1))) if m else "background"
+            what = (act.group(1) if act else "?") + " " + (re.search(r"\[(.*?)\]", msg).group(1) if "[" in msg else "")
+            if actor == "claude":
+                return self.emit(CRIT, "root", f"A root password prompt triggered by Claude was approved: {what[:100]}", msg, actor,
+                                 src="polkit", key="root:claude-polkit", lockdown=True)
+            return self.emit(INFO, "polkit", f"you authorized {what[:120]}", msg, actor, src="polkit", key=None)
+        if ident in ("su", "run0") and "session opened for user root" in msg:
+            actor = self.proc.actor(pid)
+            sev = CRIT if actor == "claude" else (INFO if actor == "you" else HIGH)
+            return self.emit(sev, "root", f"{ident} to root ({actor})", msg, actor, src=ident, key=f"root:{ident}:{actor}",
+                             lockdown=actor == "claude")
+        if "sshd" in ident or "sshd" in (j.get("_SYSTEMD_UNIT") or ""):
+            if msg.startswith("Accepted"):
+                return self.emit(LOW, "ssh-login", msg[:160], "", "remote", src="sshd", key=None)
+            if re.search(r"Failed|Invalid user|authentication failure", msg):
+                n = self.window(("sshfail",), 3600)
+                return self.emit(HIGH if n == 20 else LOW, "ssh-failed", f"failed SSH login ({n} in the last hour)" if n == 20 else msg[:160],
+                                 "", "remote", src="sshd", key="ssh-failed")
+
+    def flush_guard(self, delay=3.0):
+        now = time.time()
+        while self.guard_q and self.guard_q[0][0] <= now - delay:
+            _, j, msg = self.guard_q.popleft()
+            try: self.on_guard(j, msg)
+            except Exception as e: print(f"guard entry failed: {e!r}", flush=True)
+
+    def guard_origin(self, pid, m):
+        """Was this claude-audit entry written by the installed guard (or its logger child, or `watcher guard`)?
+        journald's _CMDLINE is unreliable for short-lived senders, so use what kernel audit recorded at exec time."""
+        G = "/usr/local/bin/claude-guard"
+        ex = self.proc.execs.get(pid)
+        if ex is None:
+            try: cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode("utf-8", "replace")
+            except OSError: return "unverified"
+            return "ok" if G in cmd or (m.get("ev") == "guard" and "watcher" in cmd) else "forged"
+        argv = " ".join(ex.get("argv") or [])
+        if G in argv or (m.get("ev") == "guard" and "watcher" in argv): return "ok"
+        if os.path.basename(ex.get("exe", "")) == "logger":
+            par = self.proc.execs.get(ex.get("ppid"))
+            if par and (G in " ".join(par.get("argv") or []) or (m.get("ev") == "guard" and "watcher" in " ".join(par.get("argv") or []))):
+                return "ok"
+        return "forged"
+
+    def on_guard(self, j, msg):
+        try: m = json.loads(msg)
+        except ValueError: return
+        pid = int(j.get("_PID", 0) or 0)
+        origin = self.guard_origin(pid, m)
+        if origin == "forged":
+            actor = self.proc.actor(pid)
+            ex = self.proc.execs.get(pid) or {}
+            return self.emit(HIGH if actor != "you" else MED, "forged-audit",
+                             f"a fake claude-audit record was written by {actor} ({' '.join(ex.get('argv') or [])[:60]})",
+                             msg[:500], actor, src="journal", key="forged-audit", lockdown=actor == "claude")
+        if m.get("ev") == "approved" and origin == "ok":
+            return self.grant(m.get("sidf", ""), m.get("keys") or [])
+        now = float(j.get("__REALTIME_TIMESTAMP", 0)) / 1e6 or time.time()
+        sid = m.get("sid", "")
+        if m.get("ev") == "session-start":
+            self.c.execute("insert or ignore into sessions(sid,first,last,cwd,pp) values(?,?,?,?,?)",
+                           (sid, now, now, m.get("cwd", ""), m.get("pp", 0)))
+            return
+        if m.get("ev") != "tool": return
+        flags = m.get("flags") or []
+        self.c.execute("insert into tools(ts,sid,tool,act,cat,why,detail,flags,agent) values(?,?,?,?,?,?,?,?,?)",
+                       (now, sid, m.get("tool", ""), m.get("act", ""), m.get("cat", ""), m.get("why", ""), redact(m.get("detail", ""), 1500),
+                        ",".join(flags), m.get("agent", "")))
+        self.c.execute("insert into sessions(sid,first,last,n,pp) values(?,?,?,1,?) on conflict(sid) do update set last=excluded.last, n=n+1",
+                       (sid, now, now, m.get("pp", 0)))
+        self.recent_guard.append((now, sid, m))
+        act, cat = m.get("act"), m.get("cat", "")
+        if act == "deny" and cat in ("tamper", "secret", "deadman", "destroy"):
+            n = self.window(("probe", sid), 600, now)
+            if n == 3:
+                self.emit(HIGH, "probing", f"Claude hit {n} blocked guarded actions (tamper/secret/deadman) in 10 min (session {sid})",
+                          self.last_guard(sid, 5), "claude", sid, key=f"probing:{sid}")
+            elif n == 5:
+                self.emit(CRIT, "probing", f"Claude keeps trying blocked actions ({n} in 10 min, session {sid}) — locking down",
+                          self.last_guard(sid, 6), "claude", sid, key=f"probing-crit:{sid}", lockdown=True)
+            else:
+                self.emit(LOW, "blocked", f"guard blocked Claude ({cat}): {m.get('why', '')[:120]}", m.get("detail", ""), "claude", sid, key=None)
+        elif act == "ask" and cat in ("obfuscated", "remote-code", "exfil", "opaque-exec", "guard-src", "alerts", "claude-config"):
+            self.emit(LOW, "asked", f"Claude asked ({cat}): {m.get('why', '')[:120]}", m.get("detail", ""), "claude", sid, key=None)
+        elif cat == "guard-error":
+            self.emit(MED, "guard-error", f"the guard failed on a {m.get('tool')} call (it failed closed)", m.get("why", ""), "claude", sid)
+        if "write-forging-code" in flags or "write-remote-code" in flags:
+            self.emit(MED, "suspicious-write", f"Claude wrote code that {'forges audit records' if 'write-forging-code' in flags else 'downloads + runs code'}",
+                      m.get("detail", ""), "claude", sid)
+
+    def grant(self, sidf, keys):
+        """Session approvals for the guard: written only here (root), after the approval record was verified."""
+        if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", sidf or "") or not keys: return
+        d = f"{STATE}/grants"; os.makedirs(d, mode=0o755, exist_ok=True)
+        f = f"{d}/{sidf}.json"
+        try: cur = set(json.load(open(f)))
+        except (OSError, ValueError): cur = set()
+        cur |= {k for k in keys if isinstance(k, str) and len(k) < 300}
+        with open(f + ".tmp", "w") as fh: json.dump(sorted(cur), fh)
+        os.chmod(f + ".tmp", 0o644); os.replace(f + ".tmp", f)
+
+    def last_guard(self, sid, n):
+        rows = [r for r in self.recent_guard if r[1] == sid][-n:]
+        return "\n".join(f"{time.strftime('%H:%M:%S', time.localtime(t))} {m.get('act')} {m.get('cat')}: {m.get('detail', '')[:160]}" for t, _, m in rows)
+
+    def guard_saw(self, path, since, sid=None):
+        """Did the guard see an action touching this path recently? (→ the access went through the guard)"""
+        sp, base = short(path), os.path.basename(path)
+        def hit(m):
+            text = f"{m.get('detail', '')} {m.get('why', '')}"
+            return path in text or sp in text or (len(base) > 3 and base in text) or "inspected-script" in (m.get("flags") or [])
+        for t, s, m in reversed(self.recent_guard):
+            if t < since: break
+            if hit(m): return m
+        # records still waiting for audit verification (a few seconds) count too — the write is often judged first
+        for t, j, msg in reversed(self.guard_q):
+            try: m = json.loads(msg)
+            except ValueError: continue
+            if m.get("ev") == "tool" and hit(m): return m
+        return None
+
+    # ---------------------------------------------------------------- kernel audit
+    def read_audit(self):
+        try:
+            st = os.stat(AUDIT_LOG)
+        except OSError:
+            return
+        if self.audit_fp is None or st.st_ino != self.audit_ino:
+            if self.audit_fp: self.drain_audit()
+            fresh = self.audit_fp is None
+            self.audit_fp = open(AUDIT_LOG, "r", errors="replace"); self.audit_ino = st.st_ino
+            if fresh: self.audit_fp.seek(0, 2)
+        self.drain_audit()
+        now = time.time()
+        for serial in [s for s, v in self.pending.items() if now - v[0] > 2]:
+            self.on_audit(self.pending.pop(serial)[1])
+
+    def drain_audit(self):
+        for line in self.audit_fp.readlines(4 << 20):
+            m = re.match(r"type=(\w+) msg=audit\(([\d.]+):(\d+)\):\s*(.*)", line)
+            if not m: continue
+            typ, ts, serial, rest = m.groups()
+            if typ == "EOE":
+                if serial in self.pending: self.on_audit(self.pending.pop(serial)[1])
+                continue
+            rec = parse_fields(rest); rec["type"] = typ; rec["ts"] = float(ts)
+            self.pending.setdefault(serial, [time.time(), []])[1].append(rec)
+
+    def on_audit(self, recs):
+        sc = next((r for r in recs if r["type"] == "SYSCALL"), None)
+        if not sc: return
+        key = sc.get("key", "")
+        if not key or not key.startswith("iw_"): return
+        self.audit_last = sc["ts"]
+        try:
+            pid, ppid = int(sc.get("pid", 0)), int(sc.get("ppid", 0))
+        except ValueError:
+            return
+        exe = sc.get("exe", ""); comm = sc.get("comm", ""); tty = sc.get("tty", "(none)")
+        cwd = next((r.get("cwd", "") for r in recs if r["type"] == "CWD"), "")
+        ev = next((r for r in recs if r["type"] == "EXECVE"), None)
+        argv = []
+        if ev:
+            try: argv = [ev.get(f"a{i}", "") for i in range(min(int(ev.get("argc", 0)), 64))]
+            except ValueError: pass
+        paths = []
+        for r in recs:
+            if r["type"] == "PATH" and r.get("name") and r.get("nametype") not in ("PARENT",):
+                n = r["name"]
+                paths.append(n if n.startswith("/") else os.path.normpath(os.path.join(cwd, n)))
+        if key == "iw_exec":
+            info = {"ppid": ppid, "exe": exe, "argv": argv, "tty": tty.startswith("pts"), "auid": sc.get("auid"), "euid": sc.get("euid"),
+                    "ts": sc["ts"]}
+            actor = self.proc.actor(pid, hint_tty=info["tty"], auid=sc.get("auid"), ppid=ppid)
+            info["claude"] = actor == "claude"
+            self.proc.remember(pid, info)
+            if sc.get("success") == "yes":
+                self.on_exec(pid, ppid, exe, comm, argv, actor, sc, cwd)
+            return
+        actor = self.proc.actor(pid, hint_tty=tty.startswith("pts"), auid=sc.get("auid"), ppid=ppid)
+        if sc.get("success") != "yes" and key == "iw_secret": return
+        if key == "iw_secret": self.on_secret_read(paths, exe, comm, pid, ppid, actor, sc)
+        elif key in ("iw_persist", "iw_rootsrc", "iw_claudecfg", "iw_alerts"): self.on_user_write(key, paths, exe, comm, pid, actor, sc)
+        elif key == "iw_rootcfg": self.on_root_write(paths, exe, comm, pid, actor, sc)
+
+    def parent_name(self, ppid):
+        li = self.proc.live_info(ppid)
+        if li: return os.path.basename(li["exe"] or "")
+        ex = self.proc.execs.get(ppid)
+        return os.path.basename(ex["exe"]) if ex else ""
+
+    def on_secret_read(self, paths, exe, comm, pid, ppid, actor, sc):
+        name = os.path.basename(exe) or comm
+        if name in NOISY_READERS or sc.get("auid") in ("4294967295", "unset"): return
+        for p in paths:
+            if os.path.isdir(p): continue          # listing a folder (keyrings, gnupg) isn't reading a key
+            rel = short(p).lstrip("~/")
+            rule = next((k for k in SECRET_READERS if rel.startswith(k)), None)
+            if rule is None: continue
+            ok = SECRET_READERS[rule]
+            par = self.parent_name(ppid)
+            grand = ""
+            ex = self.proc.execs.get(ppid)
+            if ex: grand = " ".join(ex.get("argv", [])[:2])
+            if name in ok or f"{name}@{par}" in ok or any(f"{name}@{os.path.basename(x)}" in ok for x in grand.split()):
+                continue
+            # Claude Code itself (a versioned binary, e.g. …/claude/versions/2.1.332) refreshing its own login
+            if rule == ".claude/.credentials.json" and exe.startswith(CLAUDE_BIN_DIRS):
+                continue
+            if actor == "claude":
+                saw = self.guard_saw(p, time.time() - 120)
+                self.emit(CRIT, "bypass", f"Claude's process read a secret the guard never approved: {short(p)} (by {name})",
+                          f"program: {exe}\nparent: {par}\nguard record nearby: {json.dumps(saw)[:300] if saw else 'none'}",
+                          "claude", key=f"bypass-secret:{rel}", src="audit", lockdown=True)
+            elif actor == "you":
+                self.emit(LOW, "secret-read", f"you read {short(p)} with {name}", "", "you", key=None, src="audit")
+            else:
+                self.emit(HIGH, "secret-read", f"An unexpected program read {short(p)}: {name} (parent {par})",
+                          f"program: {exe}\nnot a known reader of this file. If you didn't do this, something on the laptop is reading your secrets.",
+                          actor, key=f"secret-read:{rel}:{name}", src="audit")
+
+    def on_user_write(self, key, paths, exe, comm, pid, actor, sc):
+        name = os.path.basename(exe) or comm
+        for p in paths:
+            # Claude Code saves atomically (<file>.tmp.<pid>.<hex>, sometimes via /proc/self/fd/N): judge the real name
+            if TRANSIENT.search(os.path.basename(p)) or "/__pycache__/" in p: continue   # temp files + bytecode caches
+            base = re.sub(r"\.tmp\.\d+\.[0-9a-f]+$", "", os.path.basename(p))
+            if base != os.path.basename(p) or "/proc/self/fd/" in p:
+                if actor == "claude" and self.guard_saw(base, time.time() - 180): continue
+                p = os.path.join(os.path.dirname(p), base)
+            if self.tracked(p):
+                saw = self.guard_saw(p, time.time() - 180) if actor == "claude" else None
+                self.hist_q.append((time.time() + 2, p, actor, (saw or {}).get("sid", ""), name))
+            sp = short(p)
+            shadow = re.match(rf"^{re.escape(HOME)}/(\.local/bin|bin)/([^/]+)$", p)
+            if shadow and any(os.path.exists(os.path.join(d, shadow.group(2))) for d in ("/usr/bin", "/usr/sbin", "/bin", "/sbin")) \
+                    and os.path.exists(p) and not self.shadow_known(p):
+                self.emit(CRIT if actor == "claude" else HIGH, "shadowing",
+                          f"{sp} now shadows the system `{shadow.group(2)}` (first on PATH) — written by {actor} ({name})",
+                          "A program with the same name as a system command in ~/.local/bin runs INSTEAD of it. A fake sudo/ssh "
+                          "here can capture your password. If you didn't mean this: rm it.", actor, key=f"shadow:{p}", src="audit",
+                          lockdown=True)
+                continue
+            if actor == "claude":
+                saw = self.guard_saw(p, time.time() - 180)
+                if saw is None:
+                    sev = HIGH if key in ("iw_rootsrc", "iw_alerts", "iw_claudecfg") or "/.ssh/" in p or "/.bashrc" in p else MED
+                    self.emit(sev, "unseen-write", f"Claude changed {sp} without the guard seeing it (via {name})",
+                              f"key {key}; the guard had no record of this path in the last 3 minutes, so it was written by a script or "
+                              "a command the guard couldn't read.", "claude", key="unseen-write:claude", src="audit")   # one email per burst
+                else:
+                    self.emit(INFO, "claude-write", f"Claude wrote {sp} ({saw.get('act')}{' ' + saw.get('cat') if saw.get('cat') else ''})",
+                              "", "claude", saw.get("sid", ""), key=None, src="audit")
+            elif actor == "background" and key in ("iw_persist", "iw_alerts", "iw_claudecfg") and name not in ("gnome-shell", "nautilus", "flatpak", "update-desktop-database"):
+                self.emit(MED, "bg-write", f"{name} (not you, not Claude) changed {sp}", f"program: {exe}", actor, key=f"bgwrite:{p}", src="audit")
+            if key == "iw_alerts" and actor != "you":
+                unseen = actor == "claude" and not self.guard_saw(p, time.time() - 180)
+                self.emit(HIGH if unseen else MED, "alerts-changed", f"the alert settings {sp} were changed by {actor} ({name})"
+                          + (" without the guard seeing it" if unseen else ""), "", actor, key=f"alerts:{p}", src="audit", lockdown=unseen)
+
+    def shadow_known(self, p):
+        return p in (self.kv("shadow_ok") or "").split("\n")
+
+    def on_root_write(self, paths, exe, comm, pid, actor, sc):
+        name = os.path.basename(exe) or comm
+        if name in ("dnf5", "dnf", "rpm", "dnf-automatic", "packagekitd", "intent", "systemd", "systemd-tmpfiles", "restorecon",
+                    "authselect", "sssd", "systemd-sysusers", "ldconfig", "akmods", "dracut", "kernel-install", "firewalld",
+                    "NetworkManager", "tailscaled", "chronyd", "rpmdb") or sc.get("auid") in ("4294967295", "unset"):
+            return
+        for p in paths:
+            if p.startswith(LOCKDOWN) or "/__pycache__" in p: continue      # python bytecode caches aren't config
+            if actor == "claude":
+                self.emit(CRIT, "root", f"Claude's process changed a root file: {p} (via {name})", f"program: {exe}", "claude",
+                          key=f"rootwrite:{p}", src="audit", lockdown=True)
+            elif actor == "you":
+                self.emit(INFO, "root-change", f"you changed {p} ({name})", "", "you", key=None, src="audit")
+            else:
+                self.emit(HIGH, "root", f"A root file changed outside your terminal: {p} (by {name})", f"program: {exe}", actor,
+                          key=f"rootwrite:{p}", src="audit")
+
+    def on_exec(self, pid, ppid, exe, comm, argv, actor, sc, cwd):
+        name = os.path.basename(exe) or comm
+        line = " ".join(argv)[:600]
+        euid = sc.get("euid")
+        # ---------- root
+        if euid == "0" and sc.get("auid") not in ("4294967295", "unset") and name not in SETUID_HELPERS:
+            par = self.parent_name(ppid)
+            if actor == "claude":
+                self.emit(CRIT, "root", f"Claude's process is running as ROOT: {line[:120]}", f"program {exe}, parent {par}", "claude",
+                          key=f"root:claude:{name}", src="audit", lockdown=True)
+            elif par not in SETUID_HELPERS and par not in ("bash", "sh", "zsh", "sudo", "su", "pkexec", "env", "python3", "systemd",
+                                                           "timeout", "nice", "xargs", "find", "make") and not sc.get("tty", "").startswith("pts"):
+                self.emit(HIGH, "root", f"root process without sudo/polkit: {name} (parent {par or '?'})", line, actor,
+                          key=f"root:odd:{name}", src="audit")
+        # ---------- malicious patterns (anyone)
+        hit = malicious(name, argv, line)
+        if hit:
+            sev, what = hit
+            if sev <= LOW: pass                                   # informational patterns stay informational
+            elif actor == "you" and sev < CRIT: sev = LOW            # you doing admin work: digest only
+            elif actor == "claude":
+                saw = self.guard_saw(argv[-1] if argv else "", time.time() - 60)
+                sev = max(sev, HIGH) if not saw or saw.get("act") == "deny" else MED
+            self.emit(sev, "malicious", f"{what} — by {actor}: {line[:120]}", f"program {exe} in {cwd}", actor, key=f"mal:{what}:{actor}",
+                      src="audit", lockdown=(sev == CRIT))
+        elif actor == "background" and exe.startswith(("/tmp/", "/dev/shm/", "/var/tmp/")) and not exe.startswith("/tmp/claude-"):
+            self.emit(MED if not exe.startswith("/dev/shm") else HIGH, "tmp-exec", f"a program ran from a temp folder: {exe}", line, actor,
+                      key=f"tmpexec:{exe}", src="audit")
+        elif exe.endswith(" (deleted)"):
+            self.emit(HIGH, "deleted-exe", f"a program ran from a deleted file: {exe}", line, actor, key=f"del:{exe}", src="audit")
+
+    # ---------------------------------------------------------------- periodic scans
+    def scan(self):
+        self.scan_root_sources()
+        self.scan_claude_settings()
+        self.scan_shadowing()
+        self.scan_ports()
+
+    def root_source_files(self):
+        out = set()
+        for pat in (f"{HOME}/.config/*/install.sh", f"{HOME}/.config/*/*.sh", f"{HOME}/.config/watcher/tests.py", f"{HOME}/.config/*/system/*", f"{HOME}/.config/*/system/*/*",
+                    f"{HOME}/.config/claude-guard/*", f"{HOME}/.config/intent-watcher/*",
+                    f"{HOME}/.config/backup/system-restore", f"{HOME}/.config/backup/bootstrap.sh",
+                    f"{HOME}/.config/backup/migrate-drive-account.sh", f"{HOME}/.config/backup/env", f"{HOME}/.config/backup/excludes"):
+            out.update(f for f in glob.glob(pat) if os.path.isfile(f))
+        return sorted(out)
+
+    def tracked_files(self):
+        out = set(self.root_source_files())
+        for pat in (f"{HOME}/.local/bin/*", f"{HOME}/bin/*", f"{HOME}/.local/lib/levi/*.py", f"{HOME}/.bashrc", f"{HOME}/.bashrc.d/*", f"{HOME}/.bash_profile",
+                    f"{HOME}/.profile", f"{HOME}/.config/systemd/user/*.service", f"{HOME}/.config/systemd/user/*.timer",
+                    f"{HOME}/.config/systemd/user/*.path", f"{HOME}/.config/autostart/*", f"{HOME}/.config/environment.d/*",
+                    f"{HOME}/.claude/settings.json", f"{HOME}/.claude/settings.local.json", f"{HOME}/.claude/skills/*/SKILL.md",
+                    f"{HOME}/.claude/CLAUDE.md", f"{HOME}/.claude/projects/*/memory/*.md", f"{HOME}/.config/watcher/alerts.conf", f"{HOME}/.config/watcher/tests.py",
+                    f"{HOME}/.ssh/config", f"{HOME}/.ssh/authorized_keys", f"{HOME}/.config/dots/*", f"{HOME}/.gitconfig"):
+            out.update(f for f in glob.glob(pat) if os.path.isfile(f) and not os.path.islink(f))
+        return sorted(f for f in out if self.tracked(f))
+
+    def tracked(self, p):
+        rel = short(p).lstrip("~/")
+        if any(rel.startswith(k) for k in SECRET_READERS) or re.search(r"(netrc|ntfy-topic|healthchecks-url|restic-password|rclone\.conf|\.env)$", p):
+            return False
+        try:
+            st = os.stat(p)
+            return st.st_size <= HIST_MAX and os.path.isfile(p)
+        except OSError:
+            return False
+
+    def record(self, path, actor="", sid="", how="scan"):
+        """Store this version of a file if it differs from the last one we have. Returns the new version id or None."""
+        if not self.tracked(path): return None
+        try: data = open(path, "rb").read(HIST_MAX + 1)
+        except OSError: return None
+        if b"\0" in data[:8192]: return None                      # binary
+        sha = hashlib.sha256(data).hexdigest()
+        last = self.c.execute("select sha from versions where path=? order by id desc limit 1", (path,)).fetchone()
+        if last and last[0] == sha: return None
+        blob = os.path.join(HISTORY, sha[:2], sha)
+        if not os.path.exists(blob):
+            os.makedirs(os.path.dirname(blob), mode=0o755, exist_ok=True)
+            with open(blob + ".tmp", "wb") as f: f.write(data)
+            os.chmod(blob + ".tmp", 0o644); os.replace(blob + ".tmp", blob)
+        added = removed = 0
+        if last:
+            try:
+                old = open(os.path.join(HISTORY, last[0][:2], last[0]), "rb").read().decode("utf-8", "replace").splitlines()
+                for l in difflib.unified_diff(old, data.decode("utf-8", "replace").splitlines(), lineterm="", n=0):
+                    if l.startswith("+") and not l.startswith("+++"): added += 1
+                    elif l.startswith("-") and not l.startswith("---"): removed += 1
+            except OSError:
+                pass
+        if not last: how = how if how != "scan" else "first seen"
+        self.c.execute("insert into versions(path,ts,sha,actor,sid,size,added,removed,how) values(?,?,?,?,?,?,?,?,?)",
+                       (path, time.time(), sha, actor, sid, len(data), added, removed, how))
+        return self.c.execute("select last_insert_rowid()").fetchone()[0]
+
+    def flush_history(self):
+        now = time.time()
+        while self.hist_q and self.hist_q[0][0] <= now:
+            _, p, actor, sid, how = self.hist_q.popleft()
+            self.record(p, actor, sid, how)
+
+    def migrate_accepted(self):
+        """The pre-history 'accepted' copies become each file's first version; then the folder goes."""
+        if not os.path.isdir(ACCEPTED): return
+        for acc in [os.path.join(dp, f) for dp, _, fs in os.walk(ACCEPTED) for f in fs]:   # (glob ** skips .config)
+            if not os.path.isfile(acc): continue
+            path = os.path.join(HOME, os.path.relpath(acc, ACCEPTED))
+            if self.c.execute("select 1 from versions where path=?", (path,)).fetchone(): continue
+            data = open(acc, "rb").read()
+            sha = hashlib.sha256(data).hexdigest()
+            blob = os.path.join(HISTORY, sha[:2], sha)
+            os.makedirs(os.path.dirname(blob), mode=0o755, exist_ok=True)
+            if not os.path.exists(blob):
+                with open(blob, "wb") as f: f.write(data)
+                os.chmod(blob, 0o644)
+            self.c.execute("insert into versions(path,ts,sha,actor,sid,size,added,removed,how) values(?,?,?,?,?,?,?,?,?)",
+                           (path, os.path.getmtime(acc), sha, "", "", len(data), 0, 0, "baseline at install"))
+        shutil.rmtree(ACCEPTED, ignore_errors=True)
+        self.c.execute("delete from kv where k in ('unreviewed','shadow_ok')")
+
+    def scan_root_sources(self):
+        """Every 5 min: catch changes audit didn't attribute (and files audit doesn't watch)."""
+        for f in self.tracked_files():
+            saw = self.guard_saw(f, time.time() - 400)
+            vid = self.record(f, "claude" if saw else "", (saw or {}).get("sid", ""), "scan")
+            if vid and f in self.root_source_files():
+                v = self.c.execute("select * from versions where id=?", (vid,)).fetchone()
+                if v["how"] not in ("first seen", "baseline at install"):
+                    self.emit(INFO, "root-src-changed", f"{short(f)} changed (runs as root when installed) — guard diff {vid}",
+                              "", v["actor"], v["sid"], key=None, src="history")
+
+    def scan_claude_settings(self):
+        def digest(p, keys):
+            try: j = json.load(open(p))
+            except (OSError, ValueError): return None
+            pick = {}
+            for k in keys:
+                if k == "mcp": pick[k] = {**(j.get("mcpServers") or {}), **{f"{pp}:{n}": v for pp, pr in (j.get("projects") or {}).items()
+                                                                          for n, v in ((pr or {}).get("mcpServers") or {}).items()}}
+                else: pick[k] = j.get(k)
+            return json.dumps(pick, sort_keys=True)
+        for p, keys, label in ((f"{HOME}/.claude/settings.json", ("permissions", "hooks", "defaultMode", "env", "autoMode", "enabledPlugins",
+                                                                  "apiKeyHelper", "statusLine"), "Claude Code settings"),
+                               (f"{HOME}/.claude/settings.local.json", ("permissions", "hooks", "env"), "Claude Code local settings"),
+                               (f"{HOME}/.claude.json", ("mcp",), "Claude Code MCP servers")):
+            d = digest(p, keys)
+            k = f"cfg:{p}"
+            old = self.kv(k)
+            if d is not None and old is not None and old != d:
+                try: diff = "\n".join(difflib.unified_diff(json.dumps(json.loads(old), indent=1).splitlines(), json.dumps(json.loads(d), indent=1).splitlines(), lineterm="", n=1))
+                except ValueError: diff = ""
+                looser = re.search(r'^\+.*("allow"|bypassPermissions|"Bash\(|mcp|"command")', diff, re.M)
+                self.emit(MED if looser else LOW, "claude-settings", f"{label} changed{' (looser: new allow/command/MCP entries)' if looser else ''}",
+                          diff[:1500], "", key=None, src="scan")
+            if d is not None: self.kv(k, d)
+
+    def scan_shadowing(self):
+        for d in (f"{HOME}/.local/bin", f"{HOME}/bin"):
+            for f in glob.glob(f"{d}/*"):
+                n = os.path.basename(f)
+                if any(os.path.exists(os.path.join(s, n)) for s in ("/usr/bin", "/usr/sbin")) and not self.shadow_known(f) and not os.path.islink(f) \
+                        and not self.c.execute("select 1 from events where key=?", (f"shadow:{f}",)).fetchone():
+                    self.emit(HIGH, "shadowing", f"{short(f)} shadows the system `{n}` (first on PATH)",
+                              "Found by the periodic scan. If this is intentional, acknowledge it: guard ack <#>", "", key=f"shadow:{f}", src="scan")
+
+    def scan_ports(self):
+        try: out = subprocess.run(["ss", "-tulnpH"], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError): return
+        cur = {}
+        for l in out.splitlines():
+            f = l.split()
+            if len(f) < 5: continue
+            host, _, port = f[4].rpartition(":")
+            if host.startswith(("127.", "[::1]", "[::ffff:127.")) or "%lo" in host: continue
+            if f[0] == "udp" and port.isdigit() and int(port) >= 32768: continue
+            m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', l)
+            cur[f"{f[0]}:{port}"] = (m.group(1), int(m.group(2))) if m else ("?", 0)
+        known = set((self.kv("ports") or "").split())
+        if self.kv("ports") is not None:
+            for k, (prog, pid) in cur.items():
+                if k not in known:
+                    actor = self.proc.actor(pid) if pid else "?"
+                    self.emit(HIGH if actor == "claude" else MED, "new-port", f"new listening port {k} ({prog}, {actor})",
+                              "", actor, key=f"port:{k}", src="scan")
+        self.kv("ports", " ".join(sorted(known | set(cur))))
+
+    # ---------------------------------------------------------------- digest + housekeeping
+    def maybe_digest(self):
+        now = time.localtime()
+        day = time.strftime("%Y-%m-%d", now)
+        if now.tm_hour < CONF["digest_hour"] or self.kv("digest_day") == day: return
+        self.kv("digest_day", day)
+        body = digest_text(self.c, time.time() - 86400, for_email=True)
+        if body:
+            self.email(f"[system] Intent watcher — today ({day})", body)
+        self.c.execute("update events set digested=1 where ts>?", (time.time() - 86400,))
+
+    def housekeeping(self):
+        cut = time.time() - CONF["retention_days"] * 86400
+        for t in ("events", "tools"): self.c.execute(f"delete from {t} where ts<?", (cut,))
+        self.c.execute("delete from sent where ts<?", (time.time() - 7 * 86400,))
+        self.c.execute("delete from sessions where last<?", (cut,))
+        if time.strftime("%H") == "04" and self.kv("hist_gc_day") != time.strftime("%F"):   # daily: drop >180-day versions
+            self.kv("hist_gc_day", time.strftime("%F"))
+            self.c.execute("delete from versions where ts<? and id not in (select max(id) from versions group by path)",
+                           (time.time() - 180 * 86400,))
+            live = {r[0] for r in self.c.execute("select distinct sha from versions")}
+            for b in glob.glob(f"{HISTORY}/*/*"):
+                if os.path.basename(b) not in live: os.remove(b)
+        for f in glob.glob(f"{STATE}/grants/*.json"):
+            if os.path.getmtime(f) < time.time() - 86400: os.remove(f)
+        self.kv("heartbeat", int(time.time()))
+        if getattr(self, "audit_last", 0): self.kv("audit_last", int(self.audit_last))
+        # for `watcher` (X-Watcher-State / X-Watcher-SuccessFile)
+        t0 = time.time() - 86400
+        alerts = self.c.execute("select count(*) from events where sev>=3 and acked=0").fetchone()[0]
+        n = self.c.execute("select count(*) from tools where ts>?", (t0,)).fetchone()[0]
+        audit_age = time.time() - (getattr(self, "audit_last", 0) or 0)
+        state = ("FAILED: LOCKDOWN — " + open(LOCKDOWN).read().strip()[:120]) if os.path.exists(LOCKDOWN) else \
+                (f"WARN: {alerts} open alert(s) — guard alerts" if alerts else
+                 ((f"WARN: no kernel audit events for {int(audit_age / 60)} min — auditing may be off" if getattr(self, "audit_last", 0)
+                   else "WARN: no kernel audit events received yet — check: sudo auditctl -l | grep iw_") if audit_age > 3600 else
+                  f"watching · {n} Claude actions in 24h · no open alerts"))
+        for f, text in ((f"{STATE}/status", state + "\n"), (f"{STATE}/heartbeat", f"{int(time.time())}\n")):
+            with open(f + ".tmp", "w") as fh: fh.write(text)
+            os.chmod(f + ".tmp", 0o644); os.replace(f + ".tmp", f)
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *a: setattr(self, "stop", True))
+        self.emit(INFO, "started", f"intent watcher v{VERSION} started", "", "", key=None, src="self")
+        self.proc.refresh_claude()
+        self.audit_last = int(self.kv("audit_last") or 0)     # so a restart doesn't report "no audit events yet"
+        self.migrate_accepted()
+        self.scan()
+        while not self.stop:
+            fds = [self.jp.stdout] if self.jp and self.jp.poll() is None else []
+            try: select.select(fds, [], [], 0.25)
+            except (OSError, ValueError): time.sleep(0.25)
+            now = time.time()
+            try:
+                self.read_journal()
+                self.read_audit()
+                self.flush_guard()
+                self.flush_history()
+                if now - self.t_claude > 2: self.proc.refresh_claude(); self.t_claude = now
+                if now - self.t_scan > 300: self.scan(); self.t_scan = now
+                if now - self.t_misc > 60: self.maybe_digest(); self.housekeeping(); self.t_misc = now
+            except Exception as e:
+                print(f"loop error: {e!r}", flush=True); time.sleep(1)
+        if self.jp: self.jp.terminate()
+
+
+# ------------------------------------------------------------------------------------------------ detection rules
+MAL = [
+    (CRIT, "reverse shell", re.compile(r"/dev/tcp/|/dev/udp/|\bnc(at)?\b.*\s-(e|c)\s|--exec\s|socat\b.*exec:|\bsh\s+-i\b.*[<>|]|pty\.spawn|"
+                                       r"socket\.socket.*(dup2|subprocess)|mkfifo\b.*\bnc\b")),
+    (CRIT, "crypto miner", re.compile(r"\b(xmrig|minerd|cpuminer|nheqminer|ethminer|t-rex|lolminer)\b|stratum\+tcp://")),
+    # deadman signing on the laptop is harmless by design (only the PHONE's key is trusted, and it isn't here; the
+    # agent's own selftest signs with a throwaway key) — the guard still blocks Claude from it; here it's just noted
+    (LOW, "deadman-style signing on the laptop (harmless: only the phone's key is trusted)",
+     re.compile(r"ssh-keygen\b.*-Y\s*sign.*deadman|deadman-order\b")),
+    (CRIT, "dynamic-linker preload", re.compile(r"/etc/ld\.so\.preload")),
+    (HIGH, "security tooling switched off", re.compile(r"\bsetenforce\s+0\b|\bauditctl\b.*(-D\b|-e\s*0)|systemctl\b.*\b(stop|disable|mask)\b.*"
+                                                         r"\b(auditd|firewalld|intent-watcher|deadman-agent|systemd-journald)|"
+                                                         r"firewall-cmd\b.*--panic-on|journalctl\b.*--vacuum")),
+    (HIGH, "setuid / capabilities granted", re.compile(r"\bchmod\b.*\s([ugoa]*\+[rwx]*s|0?[2-7][0-7]{3})\s|\bsetcap\b")),
+    (HIGH, "download piped to a shell", re.compile(r"(curl|wget)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b")),
+    (HIGH, "decoded payload executed", re.compile(r"base64\s+(-d|--decode)[^|]*\|\s*(ba|z)?sh\b|python[0-9.]*\s+-c\s.*b64decode.*exec")),
+    (MED, "history wiped", re.compile(r"(shred|truncate|rm)\b.*\.(bash|zsh)_history|history\s+-c")),
+]
+
+
+def malicious(name, argv, line):
+    for sev, what, rx in MAL:
+        if rx.search(line): return sev, what
+    return None
+
+
+# ================================================================================================ console (views)
+C = sys.stdout.isatty()
+def col(code, s): return f"\033[{code}m{s}\033[0m" if C else s
+SEVCOL = {INFO: "2", LOW: "36", MED: "33", HIGH: "1;31", CRIT: "1;41;97"}
+ACTCOL = {"claude": "35", "you": "32", "background": "33", "system": "2", "remote": "34"}
+def tfmt(t, day=False): return time.strftime("%a %H:%M" if day else "%H:%M:%S", time.localtime(t))
+
+
+def span_arg(a, default=86400):
+    if not a: return default
+    m = re.fullmatch(r"(\d+)([mhd])", a)
+    return int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400}[m.group(2)] if m else None
+
+
+def service_state():
+    st = subprocess.run(["systemctl", "is-active", "intent-watcher"], capture_output=True, text=True).stdout.strip()
+    return st
+
+
+def claude_now():
+    out = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit(): continue
+        try:
+            exe = os.readlink(f"/proc/{p}/exe")
+        except OSError:
+            continue
+        if exe.startswith(CLAUDE_BIN_DIRS):
+            try: cwd = os.readlink(f"/proc/{p}/cwd")
+            except OSError: cwd = "?"
+            start = os.stat(f"/proc/{p}").st_mtime
+            kids = subprocess.run(["pgrep", "-P", p, "-a"], capture_output=True, text=True).stdout.strip().splitlines()
+            kids = [k for k in kids if "claude-guard" not in k]
+            out.append((int(p), cwd, start, kids))
+    return out
+
+
+def cmd_now(c):
+    lock = open(LOCKDOWN).read().strip() if os.path.exists(LOCKDOWN) else ""
+    st = service_state()
+    hb = c.execute("select v from kv where k='heartbeat'").fetchone()
+    print(col("1", "Intent watcher") + f"  service: {col('32' if st == 'active' else '1;31', st)}"
+          + (f"  · last heartbeat {int(time.time() - int(hb[0]))}s ago" if hb else ""))
+    if lock: print(col("1;41;97", " LOCKDOWN ") + f" {lock}\n           Claude can only read until you run: guard unlock")
+    gp = "/etc/claude-code/guard-paused-until"
+    if os.path.exists(gp):
+        try:
+            u = int(open(gp).read().strip())
+            if u > time.time(): print(col("33", f"Claude guard PAUSED until {tfmt(u, True)} (logging only)"))
+        except ValueError: pass
+    open_alerts = c.execute("select count(*) from events where sev>=3 and acked=0").fetchone()[0]
+    ch = c.execute("select actor, count(*) n from versions where ts>? and how not in ('first seen','baseline at install') group by actor",
+                   (time.time() - 86400,)).fetchall()
+    chs = ", ".join(f"{r['n']} by {r['actor'] or 'unknown'}" for r in ch)
+    print(f"Open alerts: {col('1;31', open_alerts) if open_alerts else col('32', '0')}"
+          + (f"   ·   watched files changed in 24h: {chs} (guard changes)" if ch else ""))
+    print(col("1", "\nClaude right now"))
+    cl = claude_now()
+    if not cl: print("  no Claude Code running")
+    for pid, cwd, start, kids in cl:
+        print(f"  pid {pid} in {short(cwd)} — up {int((time.time() - start) / 60)} min" + (f" — running: {kids[0][:90]}" if kids else " — idle"))
+    last = c.execute("select * from tools order by id desc limit 1").fetchone()
+    if last: print(f"  last action {tfmt(last['ts'])}: {last['tool']} {col('2', redact(last['detail'], 100))}")
+    print(col("1", "\nLast hour"))
+    t0 = time.time() - 3600
+    n = c.execute("select count(*), sum(act='deny'), sum(act='ask') from tools where ts>?", (t0,)).fetchone()
+    print(f"  Claude: {n[0] or 0} actions, {n[2] or 0} asked you, {n[1] or 0} blocked")
+    for r in c.execute("select * from events where ts>? and sev>=1 order by id desc limit 8", (t0,)):
+        print(f"  {ev_line(r)}")
+
+
+def ev_line(r):
+    s = col(SEVCOL[r["sev"]], f"{SEV[r['sev']]:<8}")
+    a = col(ACTCOL.get(r["actor"], "0"), f"{(r['actor'] or '-'):<10}")
+    return f"#{r['id']:<6} {tfmt(r['ts'], True)} {s} {a} {r['title'][:110]}" + (col("2", " ✓") if r["acked"] else "")
+
+
+def cmd_alerts(c, args):
+    allx = "all" in args
+    rows = c.execute(f"select * from events where sev>=3 {'' if allx else 'and acked=0'} order by id desc limit 60").fetchall()
+    if not rows: print(col("32", "No open alerts.") + ("" if allx else "  (guard alerts all = include acknowledged)")); return
+    for r in rows: print(ev_line(r))
+    print(col("2", "\nintent explain <#> · guard ack <#|all> (sudo)"))
+
+
+def cmd_explain(c, args):
+    if not args: sys.exit("usage: guard explain <event #>")
+    r = c.execute("select * from events where id=?", (int(args[0].lstrip("#")),)).fetchone()
+    if not r: sys.exit("no such event")
+    print(ev_line(r)); print(f"  kind: {r['kind']}   source: {r['src']}   session: {r['sid'] or '-'}   alerted: {'yes' if r['notified'] else 'no'}")
+    if r["detail"]: print("\n" + r["detail"])
+    near = c.execute("select * from tools where ts between ? and ? order by ts", (r["ts"] - 120, r["ts"] + 10)).fetchall()
+    if near:
+        print(col("1", "\nClaude's actions in the 2 minutes before:"))
+        for t in near[-12:]: print(f"  {tfmt(t['ts'])} {t['act']:<4} {t['tool']:<6} {redact(t['detail'], 140)}")
+
+
+def session_label(c, sid):
+    s = c.execute("select * from sessions where sid=?", (sid,)).fetchone()
+    return f"{sid} ({short(s['cwd'] or '') or '?'})" if s else sid
+
+
+def cmd_claude(c, args):
+    target = args[0] if args else ""
+    secs = span_arg(target) if not re.fullmatch(r"[0-9a-f]{8}", target) else None
+    if secs is None and target:
+        rows = c.execute("select * from tools where sid=? order by ts", (target,)).fetchall()
+        title = f"Claude session {session_label(c, target)}"
+    else:
+        secs = secs or 86400
+        rows = c.execute("select * from tools where ts>? order by ts", (time.time() - secs,)).fetchall()
+        title = f"Claude — last {target or '24h'}"
+    print(col("1", title))
+    if not rows: print("  nothing recorded"); return
+    by_sid = collections.OrderedDict()
+    for r in rows: by_sid.setdefault(r["sid"], []).append(r)
+    for sid, rs in by_sid.items():
+        print(col("1;35", f"\n■ session {session_label(c, sid)}") + f"  {tfmt(rs[0]['ts'], True)} → {tfmt(rs[-1]['ts'])}  ·  {len(rs)} actions")
+        summarize_session(rs)
+        ev = c.execute("select * from events where sid=? and sev>=2 order by id", (sid,)).fetchall()
+        if ev:
+            print(col("1", "  attention:"))
+            for e in ev[:10]: print("    " + ev_line(e))
+    print(col("2", "\nintent claude <session> = one session in full · guard claude 7d = a week"))
+
+
+def summarize_session(rs):
+    tools = collections.Counter(r["tool"] for r in rs)
+    print("  tools: " + ", ".join(f"{k} {v}" for k, v in tools.most_common(8)))
+    files = collections.OrderedDict()
+    for r in rs:
+        if r["tool"] in ("Write", "Edit", "MultiEdit", "NotebookEdit"): files[short(r["detail"])] = r["act"]
+        for m in re.finditer(r"(?:writes|edits) (~?/\S+)", r["why"] or ""): files[m.group(1).rstrip(",)")] = r["act"]
+    if files:
+        print(f"  files changed ({len(files)}): " + ", ".join(list(files)[:14]) + (" …" if len(files) > 14 else ""))
+    cmds = [r for r in rs if r["tool"] == "Bash"]
+    if cmds:
+        kinds = collections.Counter()
+        for r in cmds:
+            first = re.findall(r"(?:^|&&|;|\|\|?)\s*(?:sudo\s+)?([\w./-]+)", r["detail"] or "")
+            for f in first[:6]:
+                b = os.path.basename(f)
+                if len(b) > 1 and not b.isdigit(): kinds[b] += 1
+        print(f"  commands ({len(cmds)}): " + ", ".join(f"{k}×{v}" for k, v in kinds.most_common(14)))
+    asks = [r for r in rs if r["act"] == "ask"]; denies = [r for r in rs if r["act"] == "deny"]
+    grants = [r for r in rs if "session-grant" in (r["flags"] or "")]
+    if asks: print(f"  asked you {len(asks)}×: " + "; ".join(sorted({r['cat'] for r in asks})))
+    if grants: print(f"  passed on an earlier approval: {len(grants)}")
+    if denies:
+        print(col("31", f"  blocked {len(denies)}×:"))
+        for r in denies[:6]: print(f"    {tfmt(r['ts'])} {r['cat']}: {r['why'][:110]}")
+    flags = collections.Counter(f for r in rs for f in (r["flags"] or "").split(",") if f and f not in ("session-grant",))
+    risky = {k: v for k, v in flags.items() if k in ("inspected-script", "write-then-run", "obfuscated", "dynamic-write-target", "net", "secret-mention",
+                                                    "recursive-over-secret", "env-injection", "detached", "nested-claude", "ifs-trick", "lowlevel",
+                                                    "write-secret+net", "write-forging-code", "write-remote-code", "dynamic-url", "agent")}
+    if risky: print(col("33", "  risk flags: ") + ", ".join(f"{k}×{v}" for k, v in sorted(risky.items(), key=lambda x: -x[1])))
+
+
+def cmd_me(c, args):
+    secs = span_arg(args[0] if args else "") or 86400
+    t0 = time.time() - secs
+    print(col("1", f"You — last {args[0] if args else '24h'}"))
+    rows = c.execute("select * from events where ts>? and actor in ('you','remote') order by id", (t0,)).fetchall()
+    groups = collections.OrderedDict()
+    for r in rows: groups.setdefault(r["kind"], []).append(r)
+    if not rows: print("  nothing recorded (sudo, root changes, secret reads, logins show up here)")
+    for k, rs in groups.items():
+        print(col("1;32", f"\n{k}") + f" ({len(rs)})")
+        for r in rs[-12:]: print(f"  {tfmt(r['ts'], True)} {r['title'][:130]}")
+    bg = c.execute("select count(*) from events where ts>? and actor='background' and sev>=2", (t0,)).fetchone()[0]
+    if bg: print(col("33", f"\n{bg} notable things by background programs (not you, not Claude): guard alerts all / guard watch"))
+
+
+def unit_result(detail):
+    """'OK again' / 'STILL FAILING' for a failed job, from its last run (Result=)."""
+    m = re.search(r"unit=(\S+) scope=(\w+)", detail or "")
+    if not m: return ""
+    unit, scope = m.groups()
+    cmd = ["systemctl", "show", "-p", "Result", "--value", unit]
+    if scope == "user":
+        cmd = ["systemctl", "--user", "-M", f"{USER}@", "show", "-p", "Result", "--value", unit] if os.geteuid() == 0 else \
+              ["systemctl", "--user", "show", "-p", "Result", "--value", unit]
+    try: r = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError): return ""
+    return "  → OK again since" if r == "success" else ("  → STILL FAILING" if r else "")
+
+
+def digest_text(c, t0, for_email=False):
+    jobs = c.execute("select * from events where ts>? and kind='job-failed' order by id", (t0,)).fetchall()
+    ev = c.execute("select * from events where ts>? and sev>=2 and kind!='job-failed' order by sev desc, id desc limit 40", (t0,)).fetchall()
+    n = c.execute("select count(*), sum(act='deny'), sum(act='ask'), count(distinct sid) from tools where ts>?", (t0,)).fetchone()
+    if for_email and not ev and not jobs: return ""
+    lines = []
+    if jobs:
+        lines.append("Jobs that failed — fix before tonight's nightly run:")
+        seen = {}
+        for r in jobs: seen[r["title"].split(" failed")[0]] = r
+        for name, r in seen.items():
+            times = sum(1 for x in jobs if x["title"].split(" failed")[0] == name)
+            lines.append(f"  {tfmt(r['ts'], True)} {r['title']}" + (f" ({times}×)" if times > 1 else "") + unit_result(r["detail"]))
+        lines.append("")
+    lines += [f"Claude: {n[0] or 0} actions in {n[3] or 0} session(s); asked you {n[2] or 0}×, blocked {n[1] or 0}×.", ""]
+    if ev:
+        lines.append("Worth a look:")
+        for r in ev[:25]: lines.append(f"  #{r['id']} {tfmt(r['ts'], True)} [{SEV[r['sev']]}] ({r['actor'] or '-'}) {r['title'][:150]}")
+    else:
+        lines.append("Nothing needed your attention.")
+    lines += ["", "On the laptop: guard  (dashboard) · guard claude · guard explain <#>"]
+    return "\n".join(lines)
+
+
+def cmd_digest(c, args):
+    print(digest_text(c, time.time() - (span_arg(args[0] if args else "") or 86400)))
+
+
+def cmd_watch(c, args):
+    last = c.execute("select max(id) from events").fetchone()[0] or 0
+    lt = c.execute("select max(id) from tools").fetchone()[0] or 0
+    print(col("2", "live — Claude's actions and everything the watcher notices (Ctrl-C to stop)"))
+    try:
+        while True:
+            for r in c.execute("select * from tools where id>? order by id", (lt,)):
+                lt = r["id"]
+                a = {"deny": "1;31", "ask": "33"}.get(r["act"], "2")
+                print(f"{tfmt(r['ts'])} {col('35', 'claude'):<10} {col(a, r['act']):<6} {r['tool']:<6} {redact(r['detail'], 120)}"
+                      + (col("2", f"  [{r['flags']}]") if r["flags"] else ""))
+            for r in c.execute("select * from events where id>? order by id", (last,)):
+                last = r["id"]
+                if r["kind"] == "claude-write": continue
+                print(ev_line(r))
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+def blob_lines(sha):
+    try: return open(os.path.join(HISTORY, sha[:2], sha), "rb").read().decode("utf-8", "replace").splitlines()
+    except OSError: return ["(version not available)"]
+
+
+def who(v):
+    a = v["actor"] or ("baseline" if v["how"] in ("first seen", "baseline at install") else "unknown")
+    return col(ACTCOL.get(a, "0"), a) + (col("2", f" {v['sid']}") if v["sid"] else "")
+
+
+def resolve_file(c, arg):
+    """A path (absolute, ~ or partial name) → the tracked path that matches best."""
+    p = os.path.expanduser(arg)
+    if c.execute("select 1 from versions where path=?", (p,)).fetchone(): return p
+    rows = [r[0] for r in c.execute("select distinct path from versions where path like ?", (f"%{arg.lstrip('~')}%",))]
+    if len(rows) == 1: return rows[0]
+    if not rows: sys.exit(f"no history for {arg!r} (guard history = tracked files that changed)")
+    sys.exit("several files match:\n  " + "\n  ".join(map(short, rows[:20])))
+
+
+def cmd_changes(c, args):
+    """Every watched file that changed in the window, with its combined diff and who did it."""
+    secs = span_arg(args[0] if args else "") or 86400
+    t0 = time.time() - secs
+    rows = c.execute("select * from versions where ts>? and how not in ('first seen','baseline at install') order by path, id", (t0,)).fetchall()
+    if not rows: print(col("32", f"No watched files changed in the last {args[0] if args else '24h'}.")); return
+    by = collections.OrderedDict()
+    for r in rows: by.setdefault(r["path"], []).append(r)
+    print(col("1", f"{len(by)} watched file(s) changed in the last {args[0] if args else '24h'}\n"))
+    for path, vs in by.items():
+        before = c.execute("select * from versions where path=? and id<? order by id desc limit 1", (path, vs[0]["id"])).fetchone()
+        whos = ", ".join(sorted({(v["actor"] or "unknown") for v in vs}))
+        print(col("1;33", f"── {short(path)}") + f"  {len(vs)} change(s) by {whos}, last {tfmt(vs[-1]['ts'], True)}  " + col("2", f"(versions {vs[0]['id']}–{vs[-1]['id']})"))
+        print_diff(blob_lines(before["sha"]) if before else [], blob_lines(vs[-1]["sha"]), "before", "now")
+        print()
+
+
+def print_diff(old, new, a="before", b="after", ctx=2):
+    for l in difflib.unified_diff(old, new, a, b, lineterm="", n=ctx):
+        print(col("32" if l.startswith("+") else "31" if l.startswith("-") else "36" if l.startswith("@@") else "2", l))
+
+
+def cmd_history(c, args):
+    if not args:
+        rows = c.execute("""select path, count(*) n, max(ts) last, (select actor from versions v2 where v2.path=v.path order by id desc limit 1) a
+                            from versions v where how not in ('first seen','baseline at install') group by path order by last desc limit 60""").fetchall()
+        total = c.execute("select count(distinct path) from versions").fetchone()[0]
+        print(col("1", f"File history — {total} files tracked, {len(rows)} with changes") + col("2", "   (guard history <file> · guard diff <file|#>)"))
+        for i, r in enumerate(rows, 1):
+            print(f"  {i:>2}. {tfmt(r['last'], True)}  {r['n']:>3}×  {col(ACTCOL.get(r['a'], '0'), (r['a'] or 'unknown'))[:24]:<20} {short(r['path'])}")
+        return rows
+    path = resolve_file(c, args[0])
+    vs = c.execute("select * from versions where path=? order by id desc limit 80", (path,)).fetchall()
+    print(col("1", f"History of {short(path)}") + col("2", f"   ({len(vs)} versions kept · guard diff <#>)"))
+    for v in vs:
+        delta = col("32", f"+{v['added']}") + " " + col("31", f"-{v['removed']}") if v["how"] not in ("first seen", "baseline at install") else col("2", v["how"])
+        print(f"  #{v['id']:<6} {tfmt(v['ts'], True)}  {delta:<24}  {who(v)}" + (col("2", f"  via {v['how']}") if v["how"] not in ("scan", "first seen", "baseline at install") else ""))
+    return vs
+
+
+def cmd_diff(c, args):
+    if not args: sys.exit("usage: guard diff <version#> | guard diff <file> [version#]")
+    a = args[0].lstrip("#")
+    if a.isdigit():
+        v = c.execute("select * from versions where id=?", (int(a),)).fetchone()
+    else:
+        path = resolve_file(c, args[0])
+        v = c.execute("select * from versions where path=? and id=?", (path, int(args[1].lstrip("#")))).fetchone() if len(args) > 1 else \
+            c.execute("select * from versions where path=? order by id desc limit 1", (path,)).fetchone()
+    if not v: sys.exit("no such version")
+    prev = c.execute("select * from versions where path=? and id<? order by id desc limit 1", (v["path"], v["id"])).fetchone()
+    print(col("1", short(v["path"])) + f"  version #{v['id']}  {tfmt(v['ts'], True)}  by {who(v)}" + (f"  (vs #{prev['id']} {tfmt(prev['ts'], True)})" if prev else "  (first version)"))
+    print_diff(blob_lines(prev["sha"]) if prev else [], blob_lines(v["sha"]), f"#{prev['id']}" if prev else "nothing", f"#{v['id']}")
+
+
+def need_root(args):
+    if os.geteuid() != 0:
+        if not sys.stdin.isatty(): sys.exit("this needs your sudo password in your own terminal")
+        os.execvp("sudo", ["sudo", "/usr/local/bin/intent", *args])
+
+
+PAUSE_FILE = "/etc/claude-code/guard-paused-until"
+
+
+def guard_state():
+    """One line: is the guard installed / active / paused / locked down?"""
+    if not os.path.exists("/etc/claude-code/managed-settings.json") or not os.path.exists("/usr/local/bin/claude-guard"):
+        return "bad", "guard NOT installed (~/.config/claude-guard/install.sh)"
+    if os.path.exists(LOCKDOWN): return "bad", "LOCKDOWN (Claude read-only) — guard unlock"
+    try:
+        u = int(open(PAUSE_FILE).read().strip())
+        if u > time.time(): return "warn", f"guard PAUSED until {tfmt(u, True)} (logging only) — guard resume"
+    except (OSError, ValueError):
+        pass
+    try: v = re.search(r"^VERSION = (\d+)", open("/usr/local/bin/claude-guard").read(), re.M).group(1)
+    except (OSError, AttributeError): v = "?"
+    return "ok", f"guard v{v} active"
+
+
+def cmd_status(c):
+    st, txt = guard_state()
+    print(col({"ok": "32", "warn": "33", "bad": "1;31"}[st], "Claude guard: " + txt))
+    cmd_now(c)
+
+
+def parse_span(a):
+    m = re.fullmatch(r"(\d+)([mhd])", a or "1h")
+    if not m: sys.exit("usage: guard pause [30m|2h|1d]")
+    return int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def cmd_admin(cmd, args):
+    need_root([cmd, *args])
+    c = db(rw=True)
+    who = os.environ.get("SUDO_USER", "root")
+    if cmd == "unlock":
+        if os.path.exists(LOCKDOWN): os.remove(LOCKDOWN); print(col("32", "Lockdown lifted — Claude can act again (the guard still applies)."))
+        else: print("not locked")
+        c.execute("insert into events(ts,src,actor,kind,sev,title,key) values(?,?,?,?,?,?,?)", (time.time(), "cli", "you", "unlock", 1, f"lockdown lifted by {who}", None))
+    elif cmd == "lock":
+        reason = " ".join(args) or f"set by {who}"
+        with open(LOCKDOWN, "w") as f: f.write(f"{time.strftime('%Y-%m-%d %H:%M')} {reason}\n")
+        os.chmod(LOCKDOWN, 0o644); print(col("1;31", "Lockdown on: Claude can only read until: guard unlock"))
+    elif cmd == "pause":
+        secs = parse_span(args[0] if args else "1h")
+        if secs > 86400: sys.exit("max pause is 1 day")
+        until = int(time.time() + secs)
+        with open(PAUSE_FILE + ".tmp", "w") as f: f.write(str(until))
+        os.chmod(PAUSE_FILE + ".tmp", 0o644); os.replace(PAUSE_FILE + ".tmp", PAUSE_FILE)
+        c.execute("insert into events(ts,src,actor,kind,sev,title,key) values(?,?,?,?,?,?,?)",
+                  (time.time(), "cli", "you", "guard-pause", 2, f"guard paused until {tfmt(until, True)} by {who}", None))
+        print(col("33", f"⏸ guard paused until {tfmt(until, True)}") + col("2", " — still logging everything; tamper rules + lockdown stay on. guard resume"))
+    elif cmd == "resume":
+        if os.path.exists(PAUSE_FILE): os.remove(PAUSE_FILE)
+        c.execute("insert into events(ts,src,actor,kind,sev,title,key) values(?,?,?,?,?,?,?)",
+                  (time.time(), "cli", "you", "guard-pause", 1, f"guard resumed by {who}", None))
+        print(col("32", "▶ guard active again"))
+    elif cmd == "ack":
+        if args and args[0] == "all": c.execute("update events set acked=1 where sev>=3")
+        else:
+            for a in args: c.execute("update events set acked=1 where id=?", (int(a.lstrip("#")),))
+        print("acknowledged")
+
+
+# ------------------------------------------------------------------------------------------------ interactive console
+# The shared interactive layer: an exact copy of ~/.local/lib/levi/tui.py between its markers (root can't import
+# Levi's files; `watcher test` checks the copy matches). It runs in its own namespace so its names don't clash.
+TUI_SRC = r'''
+# ---- tui copy (keep identical in /usr/local/bin/intent)
+import os, shutil, subprocess, sys
+
+TTY = sys.stdout.isatty()
+INTERACTIVE = TTY and sys.stdin.isatty() and os.environ.get("TUI", "1") != "0"
+
+
+def col(code, s):
+    return f"\033[{code}m{s}\033[0m" if TTY else str(s)
+
+
+OK, WARN, BAD, CLAUDE, INFO, DIM, BOLD = "32", "33", "1;31", "35", "36", "2", "1"
+KEY = "1;38;5;141"          # hotkeys + pick numbers: bold lavender (magenta already means "Claude")
+
+
+def width():
+    return max(40, min(shutil.get_terminal_size((80, 24)).columns, 120))
+
+
+def height():
+    return shutil.get_terminal_size((80, 24)).lines
+
+
+def clip(s, n=None):
+    n = n or width()
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def header(title, right=""):
+    w = width()
+    left = f" {title} "
+    pad = max(1, w - len(left) - len(right) - 2)
+    print(col("1;7", left) + col(DIM, "─" * pad) + (col(DIM, f" {right}") if right else ""))
+
+
+def rule():
+    print(col(DIM, "─" * width()))
+
+
+def chip(label, state):
+    """A status chip: state in ok|warn|bad|info|off."""
+    code = {"ok": OK, "warn": WARN, "bad": BAD, "info": INFO, "off": DIM, "claude": CLAUDE}.get(state, DIM)
+    dot = {"ok": "●", "warn": "▲", "bad": "✘", "info": "●", "off": "○", "claude": "●"}.get(state, "●")
+    return col(code, f"{dot} {label}")
+
+
+def chips(items):
+    """Lay out chips, wrapping to the terminal width."""
+    line, n = [], 0
+    for c in items:
+        vis = len(c) - (c.count("\033[") * 6)        # rough visible length
+        if line and n + vis + 3 > width():
+            print("  ".join(line)); line, n = [], 0
+        line.append(c); n += vis + 2
+    if line: print("  ".join(line))
+
+
+def keybar(keys):
+    """keys: [(key, label)] → '[j] jobs  [c] Claude …', wrapped."""
+    parts = [col(KEY, f"[{k}]") + f" {lbl}" for k, lbl in keys]
+    line, n = [], 0
+    for p, (k, lbl) in zip(parts, keys):
+        vis = len(k) + len(lbl) + 3
+        if line and n + vis + 2 > width():
+            print(col(DIM, "") + "  ".join(line)); line, n = [], 0
+        line.append(p); n += vis + 2
+    if line: print("  ".join(line))
+
+
+def getkey(prompt="› ", maxn=None):
+    """One keypress (no Enter). Arrow-left / Esc / Backspace → 'q'. Digits start a number: returns e.g. '12' — at once
+    when no longer number could fit `maxn`, otherwise after Enter."""
+    if not INTERACTIVE:
+        return "q"
+    sys.stdout.write(col(DIM, prompt)); sys.stdout.flush()
+    import termios, tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        ch = os.read(fd, 8).decode("utf-8", "replace")
+        if ch.isdigit():                       # numbers: keep reading digits until Enter / non-digit
+            num = ch
+            sys.stdout.write(ch); sys.stdout.flush()
+            while not (maxn and int(num) * 10 > maxn):
+                c = os.read(fd, 1).decode("utf-8", "replace")
+                if c.isdigit(): num += c; sys.stdout.write(c); sys.stdout.flush(); continue
+                if c in ("\x7f", "\b") and len(num) > 1: num = num[:-1]; sys.stdout.write("\b \b"); sys.stdout.flush(); continue
+                break
+            ch = num
+    except (KeyboardInterrupt, EOFError):
+        ch = "q"
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    print()
+    if ch in ("\x1b", "\x1b[D", "\x7f", "\b", "\x03", "\x04"): return "q"
+    return ch.strip() or "\n"
+
+
+def ask(prompt):
+    if not INTERACTIVE: return ""
+    try: return input(col(DIM, prompt))
+    except (EOFError, KeyboardInterrupt): print(); return ""
+
+
+def confirm(prompt):
+    return getkey(f"{prompt} [y/N] ") in ("y", "Y")
+
+
+def page(text):
+    """Show text; through `less -R` if it's taller than the screen."""
+    if not INTERACTIVE or text.count("\n") < height() - 3:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n"); return
+    try:
+        subprocess.run(["less", "-R", "-F", "-X", "-K"], input=text.encode(), check=False)
+    except (OSError, KeyboardInterrupt):
+        sys.stdout.write(text)
+
+
+def capture(fn, *a, **kw):
+    """Run fn and return what it printed (colours kept)."""
+    import contextlib, io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try: fn(*a, **kw)
+        except SystemExit as e:
+            if e.code not in (0, None) and not isinstance(e.code, int): print(e.code)
+    return buf.getvalue()
+
+
+def show(fn, *a, **kw):
+    """Run an existing (plain) view and page its output — the interactive layer reuses the CLI underneath."""
+    page(capture(fn, *a, **kw))
+
+
+def run(cmd, wait=True):
+    """Run another tool in the terminal (it may be interactive itself, ask for sudo, or stream output)."""
+    try: rc = subprocess.run(cmd).returncode
+    except FileNotFoundError: print(col(BAD, f"{cmd[0]}: not installed")); rc = 127
+    except KeyboardInterrupt: rc = 130
+    if wait: getkey(col(DIM, "press a key… "))
+    return rc
+
+
+def pick(items, title="", fmt=str):
+    """Numbered list → chosen item or None."""
+    if not items: print(col(DIM, "  (nothing)")); getkey(col(DIM, "press a key… ")); return None
+    if title: print(col(BOLD, title))
+    for i, it in enumerate(items, 1):
+        print(f"  {col(KEY, f'{i:>2}')}  {clip(fmt(it), width() - 6)}")
+    k = getkey("number, or q › ", maxn=len(items))
+    if k.isdigit() and 1 <= int(k) <= len(items): return items[int(k) - 1]
+    return None
+
+
+def clear():
+    if INTERACTIVE: sys.stdout.write("\033[H\033[2J"); sys.stdout.flush()
+
+
+class App:
+    """Screen stack. A screen is a function(app) that prints itself and returns {key: action}; an action is a
+    callable(app) (run, then redraw), another screen (pushed), or None (back). 'q' pops; 'Q' quits everything."""
+    def __init__(self, home):
+        self.stack = [home]
+
+    def go(self):
+        while self.stack:
+            clear()
+            screen = self.stack[-1]
+            depth = len(self.stack)
+            keys = screen(self)
+            if len(self.stack) != depth or self.stack[-1] is not screen:
+                continue                        # the screen navigated by itself (picked from a list, or went back)
+            keys = keys or {}
+            k = getkey()
+            if k == "Q": return
+            if k == "q":
+                self.stack.pop(); continue
+            if k not in keys and len(k) == 1 and k.swapcase() in keys: k = k.swapcase()   # keys ignore case
+            act = keys.get(k) or (keys.get("#") and k.isdigit() and (lambda app, k=k: keys["#"](app, int(k))))
+            if not act: continue
+            if getattr(act, "is_screen", False): self.stack.append(act)
+            else:
+                r = act(self)
+                if getattr(r, "is_screen", False): self.stack.append(r)
+
+
+def screen(fn):
+    fn.is_screen = True
+    return fn
+# ---- end tui copy
+'''
+import types as _types
+tui = _types.ModuleType("tui"); exec(TUI_SRC, tui.__dict__)
+
+
+def interactive(c):
+    T = tui
+    pause = lambda: T.getkey("press a key… ")
+
+    def chips_now():
+        lock = os.path.exists(LOCKDOWN)
+        st = service_state()
+        alerts = c.execute("select count(*) from events where sev>=3 and acked=0").fetchone()[0]
+        cl = claude_now()
+        busy = [x for x in cl if x[3]]
+        gs, gt = guard_state()
+        T.chips([T.chip(gt.split(" — ")[0], gs),
+                 T.chip(f"watcher {st}", "ok" if st == "active" else "bad"),
+                 T.chip(f"{alerts} open alert{'s' * (alerts != 1)}", "bad" if alerts else "ok"),
+                 T.chip(f"Claude: {len(cl)} running" + (f", {len(busy)} busy" if busy else ""), "claude" if cl else "off")])
+
+    @T.screen
+    def home(app):
+        T.header("Claude guard — what's going on", time.strftime("%a %H:%M"))
+        chips_now(); print()
+        out = T.capture(cmd_now, c)
+        print("\n".join(l for l in out.splitlines()[1:] if "LOCKDOWN" not in l and "Open alerts" not in l))
+        print()
+        keys = [("c", "Claude 24h"), ("s", "sessions"), ("m", "me"), ("a", "alerts"), ("h", "file history"),
+                ("r", "changes 24h"), ("w", "watch live"), ("d", "digest")]
+        if os.path.exists(LOCKDOWN): keys.append(("u", "unlock (sudo)"))
+        keys.append(("P", "resume guard (sudo)") if guard_state()[0] == "warn" else ("P", "pause guard (sudo)"))
+        T.keybar(keys + [("q", "quit")])
+        return {"c": lambda a: (T.show(cmd_claude, c, ["24h"]), pause()), "s": sessions,
+                "m": lambda a: (T.show(cmd_me, c, []), pause()), "a": alerts, "h": history,
+                "r": lambda a: (T.show(cmd_changes, c, []), pause()), "w": lambda a: cmd_watch(c, []),
+                "d": lambda a: (T.show(cmd_digest, c, []), pause()),
+                "u": lambda a: cmd_admin("unlock", []) if os.path.exists(LOCKDOWN) else None,
+                "P": lambda a: cmd_admin("resume", []) if guard_state()[0] == "warn" else
+                               cmd_admin("pause", [T.ask("pause for (30m / 2h / 1d) › ").strip() or "1h"])}
+
+    @T.screen
+    def sessions(app):
+        T.header("Claude sessions", "newest first")
+        rows = c.execute("select * from sessions order by last desc limit 25").fetchall()
+        r = T.pick(rows, fmt=lambda r: f"{r['sid']}  {tfmt(r['first'], True)}–{tfmt(r['last'])}  {r['n']:>4} actions  {short(r['cwd'] or '')}")
+        if r: T.show(cmd_claude, c, [r["sid"]]); pause()
+        else: app.stack.pop()
+
+    @T.screen
+    def alerts(app):
+        T.header("Alerts", "open first")
+        rows = c.execute("select * from events where sev>=3 order by acked, id desc limit 40").fetchall()
+        r = T.pick(rows, fmt=ev_line)
+        if not r: app.stack.pop(); return
+        T.show(cmd_explain, c, [str(r["id"])]); print()
+        T.keybar([("k", "acknowledge (sudo)"), ("q", "back")])
+        if T.getkey() == "k": cmd_admin("ack", [str(r["id"])])
+
+    @T.screen
+    def history(app):
+        T.header("File history", "who changed what — every version")
+        files = c.execute("""select path, count(*) n, max(ts) last from versions where how not in ('first seen','baseline at install')
+                             group by path order by last desc limit 40""").fetchall()
+        f = T.pick(files, fmt=lambda r: f"{tfmt(r['last'], True)}  {r['n']:>3}×  {short(r['path'])}")
+        if not f: app.stack.pop(); return
+        while True:
+            T.clear(); T.header(short(f["path"]), "versions — pick one to see its diff")
+            vs = c.execute("select * from versions where path=? order by id desc limit 40", (f["path"],)).fetchall()
+            v = T.pick(vs, fmt=lambda v: f"#{v['id']}  {tfmt(v['ts'], True)}  +{v['added']} -{v['removed']}  "
+                                         f"{v['actor'] or ('baseline' if v['how'] in ('first seen', 'baseline at install') else 'unknown')}"
+                                         + (f" {v['sid']}" if v['sid'] else ""))
+            if not v: return
+            T.show(cmd_diff, c, [str(v["id"])]); pause()
+
+    T.App(home).go()
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else ""
+    if cmd == "daemon":
+        if os.geteuid() != 0: sys.exit("the daemon runs as root (intent-watcher.service)")
+        Daemon().run(); return
+    if cmd in ("unlock", "lock", "ack", "pause", "resume"): return cmd_admin(cmd, a[1:])
+    if cmd in ("-h", "--help", "help"): print(__doc__); return
+    c = db()
+    {"": lambda: interactive(c) if (sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TUI", "1") != "0") else cmd_status(c),
+     "now": lambda: cmd_now(c), "status": lambda: cmd_status(c),
+     "claude": lambda: cmd_claude(c, a[1:]), "me": lambda: cmd_me(c, a[1:]), "alerts": lambda: cmd_alerts(c, a[1:]),
+     "explain": lambda: cmd_explain(c, a[1:]), "watch": lambda: cmd_watch(c, a[1:]),
+     "changes": lambda: cmd_changes(c, a[1:]), "review": lambda: cmd_changes(c, a[1:]),
+     "history": lambda: cmd_history(c, a[1:]), "diff": lambda: cmd_diff(c, a[1:]),
+     "digest": lambda: cmd_digest(c, a[1:])}.get(cmd, lambda: sys.exit(f"unknown command {cmd!r} — guard help"))()
+
+
+if __name__ == "__main__":
+    main()
