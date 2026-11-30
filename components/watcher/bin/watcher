@@ -945,7 +945,7 @@ def app(jobs):
         print()
         T.keybar([("G", "Guard"), ("j", "jobs"), ("a", "alerts"), ("h", "file history"), ("V", "verify"), ("t", "tests"), ("f", "fix"),
                   ("b", "backup"), ("s", "snapshots"), ("u", "update"), ("d", "deadman"), ("r", "remote"),
-                  ("w", "weekly report"), ("C", "commands"), (".", "refresh"), ("q", "quit")])
+                  ("m", "DVD & movies"), ("w", "weekly report"), ("C", "commands"), (".", "refresh"), ("q", "quit")])
         return {
             "j": jobs_screen, "G": lambda a_: T.run(["guard"], wait=False),
             "V": lambda a_: (cmd_run(jobs, ["verify"]), _rows_cache.update(t=0), pause())
@@ -954,7 +954,7 @@ def app(jobs):
             "t": tests_screen, "f": lambda a_: T.run([me, "fix"]) if T.confirm("run the fixer (safe auto-fixes, then tests)") else None,
             # the other tools' own interactive views (shared with `backup ui`, bare `snapshots`, … — ~/.local/lib/levi/apps.py)
             "b": lambda a_: apps.APPS["backup"](), "s": lambda a_: apps.APPS["snapshots"](), "u": lambda a_: apps.APPS["update"](),
-            "d": lambda a_: apps.APPS["deadman"](), "r": lambda a_: apps.APPS["remote"](),
+            "d": lambda a_: apps.APPS["deadman"](), "r": lambda a_: apps.APPS["remote"](), "m": lambda a_: apps.APPS["dvd"](),
             "w": lambda a_: (T.show(cmd_report, jobs, []), pause()),
             "C": lambda a_: (T.show(cmd_commands, []), pause()),
             ".": lambda a_: _rows_cache.update(t=0),

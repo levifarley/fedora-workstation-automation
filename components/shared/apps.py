@@ -90,6 +90,24 @@ APPS = {
          ("l", "orders + away alerts log", ["deadman", "log"], None),
          ("t", "selftest (order signature checks)", ["deadman", "selftest"], None)],
         note="Arming, trusting a network and every order happen on the phone or in your own terminal — never from here."),
+    "dvd": lambda: view(
+        "DVD & movies — rip, burn, the movie SSD and its backup",
+        ["bash", "-c", 'p=$(udevadm info -q property /dev/sr0 2>/dev/null); '
+                       'if [ -z "$p" ]; then echo "Drive  no optical drive found"; '
+                       'elif grep -q "^ID_CDROM_MEDIA=1" <<<"$p"; then echo "Drive  disc inserted: $(grep "^ID_FS_LABEL=" <<<"$p" | cut -d= -f2- || true)"; '
+                       'else echo "Drive  empty"; fi; '
+                       'S="/run/media/$USER/Samsung SSD"; '
+                       'if [ -d "$S" ]; then echo "SSD    plugged in · $(find "$S" -name "*.m4v" 2>/dev/null | wc -l) movies"; else echo "SSD    not plugged in"; fi; '
+                       'echo; movies-backup status 2>/dev/null | head -6'],
+        [("r", "rip the disc (automatic)", ["ripit"], "rip the disc in the drive now (title + year looked up, then eject + encode)"),
+         ("o", "rip with options", ask(["ripit"], '--title "Name" / --year 2001 / --title-id 3 › '), None),
+         ("D", "rip disc after disc", ["ripdvd"], None),
+         ("b", "burn a movie to DVD", ask(["burnit"], "movie name (e.g. Sex Drive) › "), "burn it (put a blank DVD in first)"),
+         ("i", "make a DVD image only", ask(["mkdvdiso"], '"Movie.m4v" "Movie.iso" › '), None),
+         ("l", "update the movie list", ["movielist"], None),
+         ("m", "back up the movies now", ["movies-backup", "now"], "back up the SSD's movies to Drive now"),
+         ("e", "eject", ["eject", "/dev/sr0"], None)],
+        note="Rips land on the Samsung SSD; the movie backup also runs by itself when the SSD is plugged in and daily at 01:30."),
     "remote": lambda: view(
         "remote — phone access over Tailscale", ["remote", "status"],
         [("s", "who's connected + recent SSH logins", ["remote", "sessions"], None)]),

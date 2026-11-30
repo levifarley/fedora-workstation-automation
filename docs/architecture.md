@@ -197,7 +197,7 @@ sequenceDiagram
 | Alerts | `watcher alerts [test\|setup]` | `watcher/alerts.conf` | `/usr/local/bin/watcher-alert` (Gmail SMTP, separate alerts account) | (all) |
 | Docker | `docker` (rootless) | (none) | `systemctl --user docker`, data in `~/.local/share/docker` | (tests) |
 | Showcase | `tools/sync.sh` | `~/Projects/fedora-workstation-automation` | public GitHub repo (redacted copy) | (none) |
-| DVD tools | `ripit` · `ripdvd` · `burnit` · `mkdvdiso` · `/ripit` · `/burnit` | (scripts) | `~/.local/bin` | (none) |
+| DVD tools | `ripit` · `ripdvd` · `burnit` · `mkdvdiso` · `/ripit` · `/burnit` · `watcher` [m] | (scripts) | `~/.local/bin` (view: `~/.local/lib/levi/apps.py` dvd) | movielist, movies-backup |
 | Terminal | `ll` · `cat` (bat) · `h` · `tailf` | `~/.bashrc.d/` | (shell) | (none) |
 
 **Every watched job:** nightly · backup · update · verify · disk-health · movielist · movies-backup · backup-verify · snapshots-hourly · snapshots-cleanup · tests · report · dots · deadman · intent-watcher · install-smoke

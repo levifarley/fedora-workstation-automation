@@ -428,6 +428,21 @@ failed units or a pending reboot; `watcher fix` applies safe repairs (root-level
 approve). The test suite (`watcher test`) covers backups, restores, snapshots, firewall, SSH hardening, the guard
 and deadman.
 
+**Bare `watcher` in a terminal is an interactive app**, and the hub for everything else. Its dashboard has status chips
+(jobs, guard, alerts, Claude, backup, reboot, deadman), what needs attention, every job, and the Claude guard's
+last hour. One-key screens (case-insensitive, hotkeys in lavender) lead to:
+- **jobs:** logs, run now, pause, trigger on/off;
+- **the `guard` console;**
+- **alerts and file history;**
+- **verify, tests and fix;**
+- **each tool's own view:** backup, snapshots, update, deadman, remote, and DVD & movies (rip a disc, burn a movie
+  to DVD, make a disc image, the movie SSD and its backup).
+
+The same views open on their own (`backup ui`, bare `snapshots`, …). They're a layer over the existing commands,
+built on one small shared module (`tui.py`): every subcommand keeps its plain output for scripts, timers and tests,
+and anything that starts a job or touches the system asks first. On the phone, SSH login prints `watcher brief`, the
+same dashboard sized to a ~45-column screen, and leaves me at the shell.
+
 All alerts leave through one root-owned sender, `watcher-alert`. It emails over Gmail SMTP from a **separate,
 throwaway alerts account**: the only credential on the laptop is that account's app password, which can send mail and
 do nothing else, so stealing it gains almost nothing. Deadman mails and intent-watcher alerts are sent as high priority; the intent watcher sends with its own root-only copy of the login, so nothing running as my user can silence it.
