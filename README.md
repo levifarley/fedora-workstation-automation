@@ -255,7 +255,7 @@ sequenceDiagram
     participant W as 🧭 watcher (root)
     participant L as 👤 Me
     A->>G: edit ~/.config/backup/system/system-backup
-    G->>L: ? approve? (root-run source; once per folder per session)
+    G->>L: approve? (root-run source, once per folder per session)
     L-->>G: yes
     G->>W: verdict + flags (journal)
     A->>A: edits the file
