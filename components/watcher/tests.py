@@ -588,6 +588,20 @@ def ssh_key_private():
     bad = [k for k in keys if os.stat(k).st_mode & 0o077]
     return ok(not bad, f"readable by others: {bad}", f"{len(keys)} key(s), mode 600")
 
+@test("configs")
+def code_projects_sandboxed():
+    """Claude in ~/Projects/* runs its commands in the sandbox (sandbox-project); home-directory Claude is left alone."""
+    import runpy
+    sp = runpy.run_path(f"{HOME}/.local/bin/sandbox-project", run_name="sandbox_lib")
+    projs = sp["projects"]()
+    if not projs: raise Skip("no projects in ~/Projects")
+    bad = [f"{os.path.basename(p)} ({sp['status'](p)})" for p in projs if sp["status"](p) != "sandboxed"]
+    need = [t for t in ("bwrap", "socat") if not have(t)]
+    if need: bad.append(f"sandbox needs {' + '.join(need)}: sudo dnf install bubblewrap socat")
+    s = json.load(open(f"{HOME}/.claude/settings.json")) if os.path.exists(f"{HOME}/.claude/settings.json") else {}
+    if s.get("sandbox", {}).get("enabled"): bad.append("~/.claude/settings.json turns the sandbox on for home-directory Claude too")
+    return ok(not bad, "not sandboxed: " + ", ".join(bad) + " — fix: sandbox-project --all", f"{len(projs)} projects sandboxed")
+
 # ------------------------------------------------------------------ dvd
 @test("dvd")
 def rip_and_burn_tools_present():

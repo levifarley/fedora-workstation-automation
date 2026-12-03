@@ -33,6 +33,7 @@ done
 
 # --- claude-guard: the AI guardrail
 for f in claude-guard selftest.py install.sh managed-settings.json; do put ".config/claude-guard/$f" "claude-guard/$f"; done
+put .claude/statusline.sh                       claude-guard/statusline.sh     # guard state in Claude Code's status line
 
 # --- shared interactive UI layer (watcher app, guard console, …)
 put .local/lib/levi/tui.py                      shared/tui.py
@@ -78,7 +79,7 @@ for f in exclude paths pre-commit; do put ".config/dots/$f" "dots/$f"; done
 for f in dots-autosave.service dots-autosave.timer; do put ".config/systemd/user/$f" "dots/systemd-user/$f"; done
 
 # --- shell hooks + Claude Code skills that drive the tools
-for f in backup-check.sh update-check.sh remote.sh colors.sh; do put ".bashrc.d/$f" "shell/bashrc.d/$f"; done
+for f in backup-check.sh update-check.sh remote.sh colors.sh intent-alerts.sh; do put ".bashrc.d/$f" "shell/bashrc.d/$f"; done
 for s in watcher backup update snapshots dots deadman guard; do put ".claude/skills/$s/SKILL.md" "claude-skills/$s/SKILL.md"; done
 
 # --- the architecture document

@@ -1,9 +1,10 @@
 #!/bin/bash
 # dots pre-commit: refuse anything that looks like a secret
-# every staged file is scanned except the few that contain the patterns themselves: this hook, the guard, and
-# bootstrap.sh (it checks that a typed client secret looks like GOCSPX-…)
-bad=$(git diff --cached --name-only | grep -vxE '.config/dots/pre-commit|.config/claude-guard/claude-guard|.config/backup/bootstrap.sh' | xargs -r -d '\n' git diff --cached -U0 -- | grep -E '^\+' |
-      grep -nE 'GOCSPX-|-----BEGIN [A-Z ]*PRIVATE KEY|"access_token"|"refresh_token"|ghp_[A-Za-z0-9]{20}|github_pat_|hc-ping\.com/[0-9a-f-]{20}|levi-fedora-[0-9a-f]{24}|sk-ant-' | head -5)
+# Patterns match the SHAPE of a real secret (prefix + long token body), not the bare prefix, so code that detects or
+# redacts secrets (the guard, intent watcher, bootstrap.sh) passes without a skip list (12-01: two nightly failures
+# from bare-prefix matches). The skip list stays for this hook itself.
+bad=$(git diff --cached --name-only | grep -vxE '.config/dots/pre-commit' | xargs -r -d '\n' git diff --cached -U0 -- | grep -E '^\+' |
+      grep -nE 'GOCSPX-[A-Za-z0-9_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"(access|refresh)_token" *: *"[^"]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|hc-ping\.com/[0-9a-f-]{20}|levi-fedora-[0-9a-f]{24}|sk-ant-[A-Za-z0-9_-]{20,}|xox[bp]-[A-Za-z0-9-]{20,}|AKIA[0-9A-Z]{16}' | head -5)
 if [ -n "$bad" ]; then echo "dots: blocked — this looks like a secret:"; echo "$bad"; exit 1; fi
 for f in .config/backup/restic-password .config/watcher/ntfy-topic .config/rclone/rclone.conf; do
     git diff --cached --name-only | grep -qx "$f" && { echo "dots: blocked — $f must never be committed"; exit 1; }

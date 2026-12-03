@@ -220,8 +220,10 @@ the alert policy possible. I asked for exactly two kinds of alerts:
    that got approved** (polkit tells us the requesting PID), `sudo` without a terminal, root without sudo/polkit,
    root-config changes by anything other than me or the package manager.
 
-Everything else (my own sudo, the guard blocking things, approved writes) goes to the console and, only if
-something mattered that day, one evening digest. Desktop + email are deduplicated (once per 6 h per alert) and capped
+Everything else (my own sudo, the guard blocking things, approved writes) goes to the console and the 19:00 daily report (which also
+lists every scheduled job's result from the last 24 h). No desktop popups: while I'm at the laptop, alerts print at my
+shell prompt (and Claude Code's status line shows the open-alert count / lockdown) and are never emailed; when I'm
+away they're emailed. Alerts are deduplicated (once per 6 h per alert) and capped
 at 3 emails an hour, with a "+N more" line rather than a flood. If the event is critical **and** caused by the agent,
 the watcher sets **lockdown** and the agent is read-only until I run `guard unlock`.
 
@@ -273,11 +275,11 @@ And when something is *off*, the same pipeline reacts without me:
 | What happens | Who notices | What I get |
 |---|---|---|
 | The agent tries to read a secret, rewrite the guard, or run `git` | guard hook | blocked; logged; nothing on my phone (that's the guard working) |
-| A script the agent wrote reads my SSH key anyway | kernel audit → watcher: secret read, agent's process tree, **no matching guard decision** | 🚨 email + popup, agent **locked to read-only** |
+| A script the agent wrote reads my SSH key anyway | kernel audit → watcher: secret read, agent's process tree, **no matching guard decision** | 🚨 shell alert (at the laptop) / email (away), agent **locked to read-only** when away |
 | The agent's process ends up running as root, or gets me to approve a root password popup | watcher (process tree + polkit's requesting PID) | 🚨 + lockdown |
-| An unknown program reads a secret, or something shadows `sudo` on my PATH | watcher | ⚠ email + popup |
+| An unknown program reads a secret, or something shadows `sudo` on my PATH | watcher | ⚠ shell alert (at the laptop) / email (away) |
 | The agent keeps hitting blocked actions | watcher counts guard denials per session | ⚠ at 3, 🚨 + lockdown at 5 |
-| A nightly job fails | watcher (from the job notifier) | one line in the 19:00 digest, before the next nightly run |
+| A nightly job fails | watcher (from the job notifier) | a line at my shell prompt + the 19:00 daily report, before the next nightly run |
 | Anything else (my sudo, approved edits, routine blocks) | watcher | in the console and history; nothing sent |
 
 Two habits close the loop. **Before any `sudo …/install.sh` I run `guard changes`** and read what I'm about to make

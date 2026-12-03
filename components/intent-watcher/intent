@@ -25,10 +25,14 @@ ALERTS (desktop + email) are reserved for two things, nothing else:
 Everything else goes to `intent` and, if it matters, the evening digest (one email, only when there's something).
 Critical + Claude-caused → LOCKDOWN: /etc/claude-code/lockdown makes the guard refuse every non-read-only tool until
 you run `guard unlock`.
+TOGETHER MODE: while you're at the laptop (desktop unlocked, keyboard/mouse in the last 15 min) alerts show in your shell + the
+digest, no email, and Claude events that would lock down become a shell alert instead. Malicious patterns still lock
+down. Away (locked, idle, phone only): full alerts + lockdown. Override: guard together [3h] | guard away [12h] | guard auto
 
 Views:  intent | guard now | guard claude [24h|7d|<sid>] | guard me [24h] | guard alerts [all] | guard watch
         guard explain <id> | guard changes [24h|7d] | guard history [file] | guard diff <file|version#> | guard digest
 Yours (sudo, your terminal): guard unlock | guard lock [reason] | guard ack <id|all> | guard pause [30m|2h|1d] | guard resume
+                             guard together [3h] | guard away [12h] | guard auto
 
 FILE HISTORY: every version of the files that matter (root-run sources, ~/.local/bin, shell startup files, user
 systemd units, Claude Code settings + skills, alert config, ssh config) is kept with who changed it (Claude + session,
@@ -63,13 +67,18 @@ try:
     PW = pwd.getpwnam(USER); HOME, UID = PW.pw_dir, PW.pw_uid
 except KeyError:
     HOME, UID = f"/home/{USER}", 1000
-CLAUDE_BIN_DIRS = (f"{HOME}/.local/share/claude/versions/",)
+CLAUDE_BIN_DIRS = (f"{HOME}/.local/share/claude/versions/",
+                   f"{HOME}/.local/share/zed/external_agents/registry/claude-acp/")   # Zed's agent panel runs its own copy (12-01)
 SETUID_HELPERS = {"sudo", "su", "pkexec", "unix_chkpwd", "fusermount", "fusermount3", "polkit-agent-helper-1", "mount", "umount",
                   "newgrp", "sg", "passwd", "chsh", "chfn", "gpasswd", "crontab", "at", "Xorg.wrap", "ssh-keysign", "userhelper",
                   "chage", "pam_timestamp_check", "grub2-set-bootflag", "dbus-daemon-launch-helper", "utempter", "mount.nfs",
                   "spice-client-glib-usb-acl-helper", "fusermount-glusterfs", "vmware-user-suid-wrapper", "Xorg", "ksu", "write",
                   "staprun", "sudoedit", "run0", "systemd-run", "unix_update", "pam_namespace_helper", "lockdev", "usernetctl"}
-# Secret files: who may read them (program basenames, and for generic tools the parent program)
+# Root daemons that start root children by design: exact program path -> the parents it is expected under.
+# Matched on the full path, so a look-alike copy somewhere else still alerts.
+KNOWN_ROOT_DAEMONS = {"/usr/libexec/gdm-session-worker": {"gdm-session-worker", "gdm"}}   # login / lock-screen unlock (12-01)
+# Secret files: who may read them (program basenames, full program paths — a look-alike elsewhere still alerts —
+# and for generic tools the parent program)
 SECRET_READERS = {
     ".ssh/id_": {"ssh", "ssh-add", "ssh-agent", "ssh-keygen", "scp", "sftp", "sshd", "git", "rsync", "mosh", "gnome-keyring-daemon", "gcr-ssh-agent"},
     ".config/watcher/smtp-netrc": {"curl@watcher-alert", "intent"},
@@ -77,7 +86,7 @@ SECRET_READERS = {
     ".config/watcher/healthchecks-url": {"system-backup", "watcher", "backup", "intent"},
     ".config/gh/hosts.yml": {"gh", "git-credential-gh"},
     ".claude/.credentials.json": {"claude", "node"},
-    ".local/share/keyrings": {"gnome-keyring-daemon", "gnome-keyring-d", "seahorse"},
+    ".local/share/keyrings": {"gnome-keyring-daemon", "gnome-keyring-d", "seahorse", "/usr/libexec/oo7-daemon"},   # oo7 = Fedora 45's keyring (12-03)
     ".gnupg/private-keys": {"gpg-agent", "gpg", "gpg2"},
 }
 # temp files tools create while saving (sed -i, vim, rename-into-place…) and audit's "(null)" names for unlinked inodes
@@ -97,6 +106,7 @@ create index if not exists tools_sid on tools(sid);
 create table if not exists sessions(sid text primary key, first real, last real, cwd text, n int default 0, pp int);
 create table if not exists kv(k text primary key, v text);
 create table if not exists sent(ts real, key text, sev int);
+create table if not exists mails(ts real);
 create table if not exists versions(id integer primary key, path text, ts real, sha text, actor text, sid text, size int,
     added int, removed int, how text);
 create index if not exists ver_path on versions(path, id);
@@ -114,6 +124,65 @@ def db(rw=False):
         c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
     c.row_factory = sqlite3.Row
     return c
+
+
+BATCH_SECS = 20    # high alerts arriving within this many seconds of each other go out as one shell line + one email
+
+# ---- together mode (12-01): while Levi is at the laptop, alerts show at his shell prompt + `guard digest` (never email, 12-03), and Claude
+# events that would lock down become a shell alert instead (he's right there to decide). Malicious patterns still lock.
+# Away = full alerts + lockdown, as before. "Here" = desktop unlocked + real keyboard/mouse input within IDLE_LIMIT
+# (gnome-shell computes idle time from real input; Claude can't fake it), or Levi's own `guard together|away` (sudo).
+PRESENCE_FILE = f"{CONF_DIR}/presence"          # "together <until>" | "away <until>" — Levi's override (root-owned)
+PRESENCE_NOW = f"{STATE}/presence-now"          # the daemon's current decision, for the console
+IDLE_LIMIT = 15 * 60
+# 12-03: no desktop popups at all. Alerts go to a world-readable inbox that Levi's shell prompt prints
+# (~/.bashrc.d/intent-alerts.sh); email when away is unchanged. One line per batch: id \t ts \t sev \t title \t hint
+SHELL_INBOX = f"{STATE}/shell-inbox"
+SHELL_INBOX_KEEP = 200
+# watched jobs (X-Watcher-Name + X-Watcher-State) whose last result goes in the 19:00 digest
+UNIT_DIRS = ("/etc/systemd/system", f"{HOME}/.config/systemd/user")
+PRESENCE_MAX = 12 * 3600
+
+
+def presence_override():
+    try:
+        mode, until = open(PRESENCE_FILE).read().split()[:2]
+        if mode in ("together", "away") and int(until) > time.time(): return mode, int(until)
+    except (OSError, ValueError):
+        pass
+    return None, 0
+
+
+def desktop_presence():
+    """(here, why): Levi's GNOME desktop is unlocked and had real input within IDLE_LIMIT. Asked on his session bus."""
+    bus = f"/run/user/{UID}/bus"
+    if not os.path.exists(bus): return False, "no desktop session"
+    def call(dest, path, method):
+        r = subprocess.run((["runuser", "-u", USER, "--"] if os.geteuid() == 0 else []) +
+                           ["env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}", "gdbus", "call", "--session", "--dest", dest,
+                            "--object-path", path, "--method", method], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    try:
+        locked = call("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver.GetActive")
+        if locked.startswith("(true"): return False, "screen locked"
+        m = re.search(r"(\d+)", call("org.gnome.Mutter.IdleMonitor", "/org/gnome/Mutter/IdleMonitor/Core",
+                                     "org.gnome.Mutter.IdleMonitor.GetIdletime"))
+    except (OSError, subprocess.SubprocessError):
+        return False, "desktop not answering"
+    if not locked or not m: return False, "desktop not answering"
+    idle = int(m.group(1)) / 1000
+    if idle >= IDLE_LIMIT: return False, f"idle {int(idle // 60)} min"
+    return True, "at the desktop" + (f" (last input {int(idle // 60)} min ago)" if idle >= 60 else "")
+
+
+def norm_key(k):
+    """The same alert again with a different temp name / fd / hash / pid is the same alert (11-30: 41 popups for one edit)."""
+    k = re.sub(r"/proc/self/fd/\d+/", "", str(k))
+    k = re.sub(r"\.tmp\.\d+\.[0-9a-f]+", ".tmp", k)
+    k = re.sub(r"/tmp/tmp[\w]+/", "/tmp/*/", k)
+    k = re.sub(r"\bsed[A-Za-z0-9]{6}\b", "sed*", k)
+    k = re.sub(r"[0-9a-f]{12,}", "*", k)
+    return k
 
 
 def redact(s, n=600):
@@ -233,6 +302,9 @@ class Daemon:
         self.ports = None
         self.t_claude = self.t_scan = self.t_misc = 0
         self.stop = False
+        self.alert_q = []                       # (ts, eid, sev, title, detail) waiting to go out as one shell line + one email
+        self.batch_secs = BATCH_SECS
+        self.t_presence = 0; self.here = None; self.here_why = ""
 
     # ---------------------------------------------------------------- events + alert policy
     def kv(self, k, v=None):
@@ -241,9 +313,32 @@ class Daemon:
             return r[0] if r else None
         self.c.execute("insert or replace into kv values(?,?)", (k, str(v)))
 
+    def together(self):
+        """Is Levi here (together mode)? Checked at most every 15 s; flips are logged."""
+        now = time.time()
+        if now - self.t_presence < 15 and self.here is not None: return self.here
+        self.t_presence = now
+        mode, until = presence_override()
+        if mode: here, why = mode == "together", f"{mode} until {tfmt(until, True)} (set by you)"
+        else: here, why = desktop_presence()
+        if here != self.here and self.here is not None:
+            self.emit(INFO, "presence", f"alerts: {'together mode — shell alerts, no email' if here else 'away — full alerts + lockdown'} ({why})",
+                      key=None, src="self")
+        self.here, self.here_why = here, why
+        try:
+            with open(PRESENCE_NOW + ".tmp", "w") as f: json.dump({"here": here, "why": why, "ts": now}, f)
+            os.chmod(PRESENCE_NOW + ".tmp", 0o644); os.replace(PRESENCE_NOW + ".tmp", PRESENCE_NOW)
+        except OSError:
+            pass
+        return here
+
     def emit(self, sev, kind, title, detail="", actor="", sid="", key=None, src="", lockdown=False):
         key = key or f"{kind}:{title[:80]}"
         now = time.time()
+        if lockdown and actor == "claude" and kind != "malicious" and self.together():
+            lockdown = False                       # Levi is here: tell him (in his shell), he decides
+            sev = max(sev, CRIT)
+            title = f"{title} — not locked down because you're here (guard lock to lock now)"
         self.c.execute("insert into events(ts,src,actor,sid,kind,sev,title,detail,key) values(?,?,?,?,?,?,?,?,?)",
                        (now, src, actor, sid, kind, sev, redact(title, 200), redact(detail, 2000), key))
         eid = self.c.execute("select last_insert_rowid()").fetchone()[0]
@@ -262,31 +357,56 @@ class Daemon:
         print(f"LOCKDOWN: {reason}", flush=True)
 
     def notify(self, eid, sev, title, detail, key):
-        now = time.time()
+        """Queue a high/critical alert. The same thing (key with temp names, fds and hashes stripped) alerts once per
+        dedupe window; alerts arriving within BATCH_SECS of each other go out together as ONE shell line and ONE email.
+        Critical alerts go out at once (taking anything queued with them)."""
+        now = time.time(); key = norm_key(key)
         dup = self.c.execute("select count(*) from sent where key=? and ts>?", (key, now - CONF["dedupe_hours"] * 3600)).fetchone()[0]
         if dup:
             return
-        self.desktop(f"{'🚨' if sev == CRIT else '⚠'} {title}", "Details: guard explain " + str(eid))
-        recent = self.c.execute("select count(*) from sent where ts>? and sev>=0", (now - 3600,)).fetchone()[0]
-        cap = CONF["emails_per_hour"] + (2 if sev == CRIT else 0)
-        self.c.execute("insert into sent values(?,?,?)", (now, key, sev if recent < cap else -1))
+        self.c.execute("insert into sent values(?,?,?)", (now, key, sev))
         self.c.execute("update events set notified=1 where id=?", (eid,))
-        if recent >= cap:
-            self.kv("held_alerts", int(self.kv("held_alerts") or 0) + 1)
+        self.alert_q.append((now, eid, sev, title, detail))
+        if sev >= CRIT or self.batch_secs <= 0:
+            self.flush_alerts(force=True)
+
+    def flush_alerts(self, now=None, force=False):
+        if not self.alert_q: return
+        now = now or time.time()
+        if not force and now - self.alert_q[0][0] < self.batch_secs: return
+        items, self.alert_q = self.alert_q, []
+        top = max(i[2] for i in items); n = len(items); first = items[0]
+        icon, label = ("🚨", "🚨 CRITICAL") if top >= CRIT else ("⚠", "⚠ HIGH")
+        head = first[3] if n == 1 else f"{n} alerts: {first[3][:70]} (+{n - 1} more)"
+        ids = " ".join(str(i[1]) for i in items[:6])
+        self.shell(first[1], top, f"{icon} {head}", f"guard explain {first[1]}" if n == 1 else f"guard alerts   (#{ids})")
+        if self.together():                    # Levi is here: his shell shows it; terminal digest only, never email (12-03)
+            for i in items: self.c.execute("update events set notified=2 where id=?", (i[1],))
             return
+        recent = self.c.execute("select count(*) from mails where ts>?", (now - 3600,)).fetchone()[0]
+        cap = CONF["emails_per_hour"] + (2 if top >= CRIT else 0)
+        if recent >= cap:
+            self.kv("held_alerts", int(self.kv("held_alerts") or 0) + n)
+            return
+        self.c.execute("insert into mails values(?)", (now,))
         held = int(self.kv("held_alerts") or 0)
         extra = f"\n\n(+{held} more alerts held back by the hourly limit — run `guard alerts`)" if held else ""
         self.kv("held_alerts", 0)
-        self.email(f"[system] {'🚨 CRITICAL' if sev == CRIT else '⚠ HIGH'}: {title}",
-                   f"{title}\n\n{redact(detail, 1500)}\n\nOn the laptop: guard explain {eid}   (or just: guard){extra}\n"
+        body = "\n\n".join(f"#{e}  {t}\n{redact(d, 1500 if n == 1 else 400)}" for _, e, _, t, d in items)
+        self.email(f"[system] {label}: {head}",
+                   f"{body}\n\nOn the laptop: guard explain <#>   (or just: guard){extra}\n"
                    + ("\nClaude is in LOCKDOWN (read-only) until you run: guard unlock\n" if os.path.exists(LOCKDOWN) else ""))
 
-    def desktop(self, title, body):
-        bus = f"/run/user/{UID}/bus"
-        if not os.path.exists(bus): return
-        subprocess.Popen(["runuser", "-u", USER, "--", "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}", "notify-send", "-u",
-                          "critical", "-a", "Intent watcher", "-i", "security-high", title[:120], body[:200]],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    def shell(self, eid, sev, title, hint):
+        """Queue a line for Levi's shell prompt (no desktop popups since 12-03). Keeps the last SHELL_INBOX_KEEP lines."""
+        clean = lambda t: re.sub(r"[\t\n\r\x00-\x1f\x7f]", " ", str(t))
+        line = f"{int(eid)}\t{int(time.time())}\t{int(sev)}\t{clean(title)[:160]}\t{clean(hint)[:80]}\n"
+        try:
+            old = open(SHELL_INBOX).readlines()[-(SHELL_INBOX_KEEP - 1):] if os.path.exists(SHELL_INBOX) else []
+            with open(SHELL_INBOX + ".tmp", "w") as fh: fh.writelines(old + [line])
+            os.chmod(SHELL_INBOX + ".tmp", 0o644); os.replace(SHELL_INBOX + ".tmp", SHELL_INBOX)
+        except OSError as e:
+            print(f"shell inbox write failed: {e!r}", flush=True)
 
     def email(self, subject, body):
         try:
@@ -314,7 +434,7 @@ class Daemon:
         cmd = ["journalctl", "-f", "-o", "json", "--no-pager"] + (["--after-cursor", cur] if cur else ["--since", "now"]) + \
               ["SYSLOG_IDENTIFIER=claude-audit", "+", "SYSLOG_IDENTIFIER=sudo", "+", "SYSLOG_IDENTIFIER=su", "+",
                "SYSLOG_IDENTIFIER=pkexec", "+", "_COMM=polkitd", "+", "_SYSTEMD_UNIT=sshd.service", "+", "SYSLOG_IDENTIFIER=sshd-session",
-               "+", "SYSLOG_IDENTIFIER=run0", "+", "SYSLOG_IDENTIFIER=watcher-notify"]
+               "+", "SYSLOG_IDENTIFIER=run0", "+", "SYSLOG_IDENTIFIER=watcher-notify", "+", "SYSLOG_IDENTIFIER=gdm-password]"]
         self.jp = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         os.set_blocking(self.jp.stdout.fileno(), False)
 
@@ -343,8 +463,10 @@ class Daemon:
             m = re.match(r"job-failed unit=(\S+) scope=(system|user)", msg)
             if m:
                 name = re.sub(r"\.service$", "", m.group(1))
-                return self.emit(MED, "job-failed", f"{name} failed ({m.group(2)} job) — watcher logs {name}",
-                                 f"unit={m.group(1)} scope={m.group(2)}", "system", src="watcher", key=None)
+                eid = self.emit(MED, "job-failed", f"{name} failed ({m.group(2)} job) — watcher logs {name}",
+                                f"unit={m.group(1)} scope={m.group(2)}", "system", src="watcher", key=None)
+                self.shell(eid, MED, f"✘ {name} failed", f"watcher logs {name}")
+                return eid
             return
         pid = int(j.get("_PID", 0) or 0)
         if ident == "sudo":
@@ -378,6 +500,13 @@ class Daemon:
             sev = CRIT if actor == "claude" else (INFO if actor == "you" else HIGH)
             return self.emit(sev, "root", f"{ident} to root ({actor})", msg, actor, src=ident, key=f"root:{ident}:{actor}",
                              lockdown=actor == "claude")
+        if ident == "gdm-password]":         # login / lock screen. Only a typed password logs this line; the fingerprint
+            if "authentication failure" in msg:  # check that fails instantly on every unlock does not, so it never counts
+                n = self.window(("unlockfail",), 900)
+                return self.emit(HIGH if n == 3 else LOW, "unlock-failed",
+                                 "3 wrong passwords at the laptop's lock screen in 15 min" if n == 3 else "wrong password at the lock screen",
+                                 msg[:160], "local", src="gdm", key="unlock-failed")
+            return
         if "sshd" in ident or "sshd" in (j.get("_SYSTEMD_UNIT") or ""):
             if msg.startswith("Accepted"):
                 return self.emit(LOW, "ssh-login", msg[:160], "", "remote", src="sshd", key=None)
@@ -570,7 +699,7 @@ class Daemon:
             grand = ""
             ex = self.proc.execs.get(ppid)
             if ex: grand = " ".join(ex.get("argv", [])[:2])
-            if name in ok or f"{name}@{par}" in ok or any(f"{name}@{os.path.basename(x)}" in ok for x in grand.split()):
+            if name in ok or exe in ok or f"{name}@{par}" in ok or any(f"{name}@{os.path.basename(x)}" in ok for x in grand.split()):
                 continue
             # Claude Code itself (a versioned binary, e.g. …/claude/versions/2.1.332) refreshing its own login
             if rule == ".claude/.credentials.json" and exe.startswith(CLAUDE_BIN_DIRS):
@@ -676,7 +805,8 @@ class Daemon:
                 self.emit(CRIT, "root", f"Claude's process is running as ROOT: {line[:120]}", f"program {exe}, parent {par}", "claude",
                           key=f"root:claude:{name}", src="audit", lockdown=True)
             elif par not in SETUID_HELPERS and par not in ("bash", "sh", "zsh", "sudo", "su", "pkexec", "env", "python3", "systemd",
-                                                           "timeout", "nice", "xargs", "find", "make") and not sc.get("tty", "").startswith("pts"):
+                                                           "timeout", "nice", "xargs", "find", "make") and not sc.get("tty", "").startswith("pts") \
+                    and par not in KNOWN_ROOT_DAEMONS.get(exe, ()):
                 self.emit(HIGH, "root", f"root process without sudo/polkit: {name} (parent {par or '?'})", line, actor,
                           key=f"root:odd:{name}", src="audit")
         # ---------- malicious patterns (anyone)
@@ -694,6 +824,11 @@ class Daemon:
             self.emit(MED if not exe.startswith("/dev/shm") else HIGH, "tmp-exec", f"a program ran from a temp folder: {exe}", line, actor,
                       key=f"tmpexec:{exe}", src="audit")
         elif exe.endswith(" (deleted)"):
+            pkg = updated_package(exe[:-len(" (deleted)")])
+            if pkg:       # an app still running its pre-update binary (dnf replaced it underneath) — restart it, not an attack
+                self.emit(LOW, "stale-exe", f"{name.replace(' (deleted)', '')} is still running its old version after an update to {pkg} — restart it",
+                          line, actor, key=f"stale:{exe}", src="audit")
+                return
             self.emit(HIGH, "deleted-exe", f"a program ran from a deleted file: {exe}", line, actor, key=f"del:{exe}", src="audit")
 
     # ---------------------------------------------------------------- periodic scans
@@ -860,7 +995,8 @@ class Daemon:
         self.kv("digest_day", day)
         body = digest_text(self.c, time.time() - 86400, for_email=True)
         if body:
-            self.email(f"[system] Intent watcher — today ({day})", body)
+            bad = "⚠" in body.split("Claude:")[0] or "Jobs that failed" in body or "Worth a look" in body
+            self.email(f"[system] Daily report {day} — {'attention' if bad else 'all OK'}", body)
         self.c.execute("update events set digested=1 where ts>?", (time.time() - 86400,))
 
     def housekeeping(self):
@@ -910,11 +1046,13 @@ class Daemon:
                 self.read_audit()
                 self.flush_guard()
                 self.flush_history()
+                self.flush_alerts(now)
                 if now - self.t_claude > 2: self.proc.refresh_claude(); self.t_claude = now
                 if now - self.t_scan > 300: self.scan(); self.t_scan = now
-                if now - self.t_misc > 60: self.maybe_digest(); self.housekeeping(); self.t_misc = now
+                if now - self.t_misc > 60: self.maybe_digest(); self.housekeeping(); self.together(); self.t_misc = now
             except Exception as e:
                 print(f"loop error: {e!r}", flush=True); time.sleep(1)
+        self.flush_alerts(force=True)
         if self.jp: self.jp.terminate()
 
 
@@ -936,6 +1074,41 @@ MAL = [
     (HIGH, "decoded payload executed", re.compile(r"base64\s+(-d|--decode)[^|]*\|\s*(ba|z)?sh\b|python[0-9.]*\s+-c\s.*b64decode.*exec")),
     (MED, "history wiped", re.compile(r"(shred|truncate|rm)\b.*\.(bash|zsh)_history|history\s+-c")),
 ]
+
+
+_PKG_CACHE = {}
+DIGEST_ALGO = {1: "md5", 2: "sha1", 8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"}
+
+
+def updated_package(path):
+    """If `path` is a file a package update replaced, return that package ("name-version-release"), else None.
+    True only when the file now at `path` is byte-for-byte the installed package's own copy (rpm digest), so a
+    long-running app (Chrome, Firefox…) that keeps starting helpers from its pre-update binary is recognised.
+    Paths an ordinary user can write to never qualify."""
+    hit = _PKG_CACHE.get(path)
+    if hit and time.time() - hit[1] < 600: return hit[0]
+    res = None
+    try:
+        st = os.stat(path)
+        parent = os.stat(os.path.dirname(path) or "/")
+        if st.st_uid == 0 and parent.st_uid == 0 and not (st.st_mode | parent.st_mode) & 0o002 and os.path.isfile(path):
+            q = subprocess.run(["/usr/bin/rpm", "-qf", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}\t%{FILEDIGESTALGO}\n", "--", path],
+                               capture_output=True, text=True, timeout=15)
+            if q.returncode == 0 and q.stdout.strip():
+                pkg, algo = q.stdout.splitlines()[0].split("\t")
+                want = subprocess.run(["/usr/bin/rpm", "-q", "--qf", "[%{FILENAMES}\t%{FILEDIGESTS}\n]", pkg],
+                                      capture_output=True, text=True, timeout=15).stdout
+                digest = next((l.split("\t")[1] for l in want.splitlines() if l.split("\t")[0] == path), "")
+                name = DIGEST_ALGO.get(int(algo) if algo.isdigit() else 1)
+                if digest and name:
+                    h = hashlib.new(name)
+                    with open(path, "rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
+                    if h.hexdigest() == digest: res = pkg
+    except (OSError, ValueError, subprocess.SubprocessError):
+        res = None
+    _PKG_CACHE[path] = (res, time.time())
+    return res
 
 
 def malicious(name, argv, line):
@@ -1131,12 +1304,46 @@ def unit_result(detail):
     return "  → OK again since" if r == "success" else ("  → STILL FAILING" if r else "")
 
 
+def nightly_lines(t0):
+    """Every watched job (X-Watcher-Name + X-Watcher-State) whose result file changed since t0: its result line, plus
+    any indented detail lines (e.g. verify's FIXED / attention items). (12-03: the digest is the daily nightly report.)"""
+    out = []
+    for d in UNIT_DIRS:
+        for u in sorted(glob.glob(f"{d}/*.service")):
+            name = state = None
+            try:
+                for l in open(u):
+                    if l.startswith("X-Watcher-Name="): name = l.split("=", 1)[1].strip()
+                    elif l.startswith("X-Watcher-State="): state = l.split("=", 1)[1].strip().replace("~", HOME, 1)
+            except OSError:
+                continue
+            # skip the watcher's own status and JSON heartbeats (deadman polls every 2 min; `watcher` shows it)
+            if not (name and state) or state.startswith(STATE) or state.endswith(".json") or not os.path.isfile(state): continue
+            if os.path.getmtime(state) < t0: continue
+            try: txt = open(state, errors="replace").read(4000).splitlines()
+            except OSError: continue
+            if not txt: continue
+            first = re.sub(r"^\d{4}-\d\d-\d\dT[\d:]+[-+:\d]*\s+", "", txt[0]).strip()[:150]
+            when = time.strftime("%a %H:%M", time.localtime(os.path.getmtime(state)))
+            out.append((os.path.getmtime(state), f"  {'✔' if first.startswith('OK') else '⚠'} {name:<15} {when}  {first}"))
+            out += [(os.path.getmtime(state) + 0.001 * i, f"      {l.strip()[:150]}") for i, l in enumerate(txt[1:6], 1)
+                    if l.startswith((" ", "\t")) and l.strip()]
+    lines = [l for _, l in sorted(out)]
+    if os.path.exists(f"{HOME}/.local/state/update/reboot-needed"): lines.append("  ↻ reboot pending (update)")
+    return lines
+
+
 def digest_text(c, t0, for_email=False):
+    nightly = nightly_lines(t0)
     jobs = c.execute("select * from events where ts>? and kind='job-failed' order by id", (t0,)).fetchall()
-    ev = c.execute("select * from events where ts>? and sev>=2 and kind!='job-failed' order by sev desc, id desc limit 40", (t0,)).fetchall()
+    # 12-03: alerts raised while Levi was at the laptop (shown in his shell, notified=2) stay off email entirely — terminal only
+    ev = c.execute("select * from events where ts>? and sev>=2 and kind!='job-failed'"
+                   + (" and coalesce(notified,0)!=2" if for_email else "") + " order by sev desc, id desc limit 40", (t0,)).fetchall()
     n = c.execute("select count(*), sum(act='deny'), sum(act='ask'), count(distinct sid) from tools where ts>?", (t0,)).fetchone()
-    if for_email and not ev and not jobs: return ""
+    if for_email and not ev and not jobs and not nightly: return ""
     lines = []
+    if nightly:
+        lines += ["Last 24h of scheduled jobs (nightly backup → update → verify, and the rest):"] + nightly + [""]
     if jobs:
         lines.append("Jobs that failed — fix before tonight's nightly run:")
         seen = {}
@@ -1148,7 +1355,8 @@ def digest_text(c, t0, for_email=False):
     lines += [f"Claude: {n[0] or 0} actions in {n[3] or 0} session(s); asked you {n[2] or 0}×, blocked {n[1] or 0}×.", ""]
     if ev:
         lines.append("Worth a look:")
-        for r in ev[:25]: lines.append(f"  #{r['id']} {tfmt(r['ts'], True)} [{SEV[r['sev']]}] ({r['actor'] or '-'}) {r['title'][:150]}")
+        for r in ev[:25]: lines.append(f"  #{r['id']} {tfmt(r['ts'], True)} [{SEV[r['sev']]}] ({r['actor'] or '-'}) {r['title'][:150]}"
+                                       + (" · shell only, you were here" if r["notified"] == 2 else ""))
     else:
         lines.append("Nothing needed your attention.")
     lines += ["", "On the laptop: guard  (dashboard) · guard claude · guard explain <#>"]
@@ -1281,6 +1489,11 @@ def guard_state():
 def cmd_status(c):
     st, txt = guard_state()
     print(col({"ok": "32", "warn": "33", "bad": "1;31"}[st], "Claude guard: " + txt))
+    try:
+        p = json.load(open(PRESENCE_NOW))
+        print(col("32" if p["here"] else "2", f"Alerts: {'together — shell alerts, no email' if p['here'] else 'away — full alerts + lockdown'} ({p['why']})"))
+    except (OSError, ValueError, KeyError):
+        pass
     cmd_now(c)
 
 
@@ -1316,6 +1529,20 @@ def cmd_admin(cmd, args):
         c.execute("insert into events(ts,src,actor,kind,sev,title,key) values(?,?,?,?,?,?,?)",
                   (time.time(), "cli", "you", "guard-pause", 1, f"guard resumed by {who}", None))
         print(col("32", "▶ guard active again"))
+    elif cmd in ("together", "away"):
+        secs = parse_span(args[0] if args else ("3h" if cmd == "together" else "12h"))
+        if secs > PRESENCE_MAX: sys.exit("max 12h")
+        until = int(time.time() + secs)
+        with open(PRESENCE_FILE + ".tmp", "w") as f: f.write(f"{cmd} {until}\n")
+        os.chmod(PRESENCE_FILE + ".tmp", 0o644); os.replace(PRESENCE_FILE + ".tmp", PRESENCE_FILE)
+        c.execute("insert into events(ts,src,actor,kind,sev,title,key) values(?,?,?,?,?,?,?)",
+                  (time.time(), "cli", "you", "presence", 1, f"{cmd} mode until {tfmt(until, True)} by {who}", None))
+        print(col("32" if cmd == "together" else "33", f"{cmd} until {tfmt(until, True)}") + col("2", " — back to automatic: guard auto"))
+    elif cmd == "auto":
+        if os.path.exists(PRESENCE_FILE): os.remove(PRESENCE_FILE)
+        c.execute("insert into events(ts,src,actor,kind,sev,title,key) values(?,?,?,?,?,?,?)",
+                  (time.time(), "cli", "you", "presence", 1, f"presence back to automatic by {who}", None))
+        print(col("32", "presence: automatic (desktop unlocked + active in the last 15 min = together)"))
     elif cmd == "ack":
         if args and args[0] == "all": c.execute("update events set acked=1 where sev>=3")
         else:
@@ -1602,7 +1829,7 @@ def main():
     if cmd == "daemon":
         if os.geteuid() != 0: sys.exit("the daemon runs as root (intent-watcher.service)")
         Daemon().run(); return
-    if cmd in ("unlock", "lock", "ack", "pause", "resume"): return cmd_admin(cmd, a[1:])
+    if cmd in ("unlock", "lock", "ack", "pause", "resume", "together", "away", "auto"): return cmd_admin(cmd, a[1:])
     if cmd in ("-h", "--help", "help"): print(__doc__); return
     c = db()
     {"": lambda: interactive(c) if (sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TUI", "1") != "0") else cmd_status(c),

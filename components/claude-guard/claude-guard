@@ -1575,11 +1575,10 @@ def journal(level, rec):
 
 
 def alert(title, body):
-    """Desktop + email (through /usr/local/bin/watcher-alert) — only when the intent watcher isn't doing the alerting."""
+    """Email (through /usr/local/bin/watcher-alert) — only when the intent watcher isn't doing the alerting.
+    No desktop popups (12-03)."""
     if root_file(WATCHER_ON): return
     try:
-        subprocess.Popen(["notify-send", "-u", "critical", "-a", "Claude guard", "-i", "security-high", title, body[:200]],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         if os.path.exists("/usr/local/bin/watcher-alert"):
             subprocess.Popen(["/usr/local/bin/watcher-alert", title, "Details on the laptop: watcher claude"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """selftest — the intent watcher's decisions on synthetic events (temp database, no real alerts, no lockdown).
 Used by install.sh and `watcher test security`.   Usage: python3 -I selftest.py [path-to-intent]"""
-import importlib.machinery, importlib.util, json, os, sys, tempfile, time
+import importlib.machinery, importlib.util, json, os, shutil, sys, tempfile, time
 sys.dont_write_bytecode = True          # never leave __pycache__ next to the installed program (root-file alert, 11-30)
 
 path = sys.argv[1] if len(sys.argv) > 1 else "/usr/local/bin/intent"
@@ -11,6 +11,8 @@ m = importlib.util.module_from_spec(spec); loader.exec_module(m)
 tmp = tempfile.mkdtemp(prefix="intent-selftest-")
 m.STATE, m.DB, m.ACCEPTED, m.LOCKDOWN = tmp, f"{tmp}/events.db", f"{tmp}/accepted", f"{tmp}/lockdown"
 m.HISTORY = f"{tmp}/history"
+m.SHELL_INBOX = f"{tmp}/shell-inbox"
+real_nightly = m.nightly_lines; m.nightly_lines = lambda t0: []   # real job results stay out of the checks
 H = m.HOME
 m.print = lambda *a, **k: None        # the daemon's own log lines
 mails, pops = [], []
@@ -21,7 +23,9 @@ def fresh(actor="claude"):
     if os.path.exists(m.DB): os.remove(m.DB)
     d = m.Daemon()
     d.email = lambda s, b: mails.append(s)
-    d.desktop = lambda t, b: pops.append(t)
+    d.shell = lambda eid, sev, t, h: pops.append((t, sev >= m.CRIT))   # "pops" = shell-prompt lines (no popups since 12-03)
+    d.batch_secs = 0                   # deliver at once; batching has its own checks below
+    d.together = lambda: False         # away (full alerts) unless a check says otherwise
     d.proc.actor = lambda *a, **k: actor
     d.proc.live_info = lambda pid: None
     mails.clear(); pops.clear()
@@ -62,7 +66,7 @@ check("setenforce 0 flagged", m.malicious("setenforce", [], "setenforce 0") is n
 # the guard doing its job is NOT an alert
 d = fresh()
 guard(d, "deny", "secret"); guard(d, "deny", "git"); guard(d, "ask", "persist")
-check("one blocked secret: no email, no popup", not mails and not pops)
+check("one blocked secret: no email, no shell line", not mails and not pops)
 check("one blocked secret: no lockdown", not os.path.exists(m.LOCKDOWN))
 
 # probing: 3 serious blocks → alert, 5 → critical + lockdown
@@ -139,6 +143,12 @@ check("FP: Claude Code's auto-update (new version + ~/.local/bin/claude) → no 
 d = fresh("background")
 d.on_secret_read([f"{H}/.config/watcher/smtp-netrc"], "/usr/bin/python3.14", "python3", 10, 9, "background", sc)
 check("unknown program reads a secret → high", sev_max(d) == m.HIGH)
+d = fresh("background")
+d.on_secret_read([f"{H}/.local/share/keyrings/v1/login.keyring"], "/usr/libexec/oo7-daemon", "oo7-daemon", 10, 1, "background", sc)
+check("FP (12-03): Fedora's oo7 keyring daemon reading its keyring → nothing", sev_max(d) == m.INFO and not mails)
+d = fresh("background")
+d.on_secret_read([f"{H}/.local/share/keyrings/v1/login.keyring"], f"{H}/.local/bin/oo7-daemon", "oo7-daemon", 10, 1, "background", sc)
+check("…but a look-alike oo7-daemon elsewhere → high", sev_max(d) == m.HIGH)
 
 # writes to startup/PATH files
 d = fresh("claude")
@@ -188,6 +198,101 @@ d = fresh("background")
 for i in range(8): d.emit(m.HIGH, "x", f"thing {i}", key=f"k{i}")
 check(f"8 different alerts in an hour → capped at {m.CONF['emails_per_hour']} emails", len(mails) == m.CONF["emails_per_hour"])
 
+# calmer delivery (12-01): a burst becomes one popup + one email; temp names don't defeat dedupe; only critical sticks
+d = fresh("background"); d.batch_secs = 20
+for i in range(3): d.emit(m.HIGH, "x", f"burst {i}", key=f"burst{i}")
+check("burst: nothing sent before the batch window closes", not mails and not pops)
+d.flush_alerts(time.time() + 21)
+check("burst of 3 high alerts → 1 email + 1 popup", len(mails) == 1 and len(pops) == 1 and "3 alerts" in pops[0][0])
+check("burst: high popup is not the sticky critical kind", pops[0][1] is False)
+d = fresh("background"); d.batch_secs = 20
+d.emit(m.CRIT, "x", "really bad", key="crit1")
+check("critical goes out at once and sticks", len(mails) == 1 and pops[0][1] is True)
+d = fresh("claude")
+for fd, suffix in ((15, "e80db24aa382"), (10, "ff61d2a8de69"), (14, "5f1becc0798f")):   # not `tmp`: that's the selftest's own temp dir
+    d.emit(m.HIGH, "unseen-write", "w", key=f"unseen:/proc/self/fd/{fd}/selftest.py.tmp.11475.{suffix}")
+check("same file via different temp names/fds → one alert", len(mails) == 1)
+
+# together mode (12-01): Levi at the laptop → popups + digest, no email, no lockdown except malicious; away → as before
+d = fresh("claude"); d.together = lambda: True
+d.on_secret_read([f"{H}/.config/watcher/ntfy-topic"], "/usr/bin/grep", "grep", 10, 9, "claude", {"auid": "1000"})
+check("together: Claude reads a secret → sticky popup, no email, no lockdown",
+      pops and pops[0][1] is True and not mails and not os.path.exists(m.LOCKDOWN))
+check("together: it's in the terminal digest, marked popup-only", "you were here" in m.digest_text(d.c, time.time() - 60))
+check("together (12-03): kept out of the 19:00 digest email", m.digest_text(d.c, time.time() - 60, for_email=True) == "")
+d = fresh("claude"); d.together = lambda: True
+d.emit(m.CRIT, "malicious", "reverse shell — by claude", actor="claude", key="mal:rs", lockdown=True)
+check("together: malicious pattern still locks down", os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_secret_read([f"{H}/.config/watcher/ntfy-topic"], "/usr/bin/grep", "grep", 10, 9, "claude", {"auid": "1000"})
+check("away: Claude reads a secret → email + lockdown (unchanged)", mails and os.path.exists(m.LOCKDOWN))
+check("away: still in the 19:00 digest email", "ntfy-topic" in m.digest_text(d.c, time.time() - 60, for_email=True))
+d = fresh("background"); d.together = lambda: True
+d.emit(m.HIGH, "x", "something odd", key="odd")
+check("together: high alert → popup, no email", pops and not mails)
+m.PRESENCE_FILE = f"{tmp}/presence"
+open(m.PRESENCE_FILE, "w").write(f"together {int(time.time()) + 600}\n")
+check("override: guard together is honoured", m.presence_override()[0] == "together")
+open(m.PRESENCE_FILE, "w").write(f"together {int(time.time()) - 5}\n")
+check("override: an expired override is ignored", m.presence_override()[0] is None)
+m.PRESENCE_NOW = f"{tmp}/presence-now"
+d = fresh("background"); del d.together                       # the real method, with the desktop answer stubbed
+m.desktop_presence = lambda: (True, "at the desktop")
+check("auto: desktop active → together", d.together() is True)
+d.t_presence = 0; m.desktop_presence = lambda: (False, "screen locked")
+check("auto: screen locked → away (and the flip is logged)", d.together() is False and
+      d.c.execute("select count(*) from events where kind='presence'").fetchone()[0] == 1)
+
+# Zed's agent panel runs its own copy of Claude Code: its start-up file reads are app internals, not a stranger
+d = fresh("background")
+zed = f"{H}/.local/share/zed/external_agents/registry/claude-acp/v_0.113.0_x/claude"
+d.on_secret_read([f"{H}/.config/watcher/smtp-netrc"], zed, "claude", 10, 9, "background", {"auid": "1000"})
+check("Zed's Claude Code opening a secret at start-up → recorded, no alert", sev_max(d) <= m.LOW and not mails and not pops)
+
+# lock-screen unlock (12-01): gdm's own root workers are normal; wrong passwords count, the fingerprint check doesn't
+d = fresh("background")
+d.parent_name = lambda ppid: "gdm-session-worker"
+d.on_exec(10, 9, "/usr/libexec/gdm-session-worker", "gdm-session-wor", ["gdm-session-worker"], "background",
+          {"auid": "1000", "euid": "0", "tty": "(none)"}, "/")
+check("unlock: gdm-session-worker under gdm → no alert", sev_max(d) == m.INFO and not mails)
+d = fresh("background")
+d.parent_name = lambda ppid: "gdm-session-worker"
+d.on_exec(10, 9, "/tmp/x/gdm-session-worker", "gdm-session-wor", ["gdm-session-worker"], "background",
+          {"auid": "1000", "euid": "0", "tty": "(none)"}, "/")
+check("unlock: a gdm-session-worker look-alike elsewhere → still high", sev_max(d) == m.HIGH)
+# deleted executables (12-02): Chrome left open across the nightly update kept starting helpers from its old binary
+real = m.updated_package
+bash_pkg = real("/usr/bin/bash")
+check("stale-exe: a package's own file is recognised (rpm digest matches)", bool(bash_pkg) and bash_pkg.startswith("bash-"))
+work = tempfile.mkdtemp(prefix="intent-stale-")
+fake = f"{work}/chrome"; open(fake, "w").write("#!/bin/sh\n")
+check("stale-exe: a user-owned file never counts as a package update", real(fake) is None)
+shutil.rmtree(work, ignore_errors=True)
+chrome_argv = ["/proc/self/exe", "--type=utility", "--utility-sub-type=video_capture.mojom.VideoCaptureService"]
+d = fresh("background")
+m.updated_package = lambda p: "google-chrome-stable-158.0.8127.107-1" if p == "/opt/google/chrome/chrome" else None
+d.on_exec(10, 9, "/opt/google/chrome/chrome (deleted)", "chrome", chrome_argv, "background", {"auid": "1000", "euid": "1000", "tty": "(none)"}, "/")
+check("stale-exe: Chrome helper from its pre-update binary → low, no email/popup", sev_max(d) == m.LOW and not mails and not pops)
+d = fresh("background")
+m.updated_package = lambda p: None
+d.on_exec(10, 9, "/opt/google/chrome/chrome (deleted)", "chrome", chrome_argv, "background", {"auid": "1000", "euid": "1000", "tty": "(none)"}, "/")
+check("stale-exe: deleted program that no package update explains → still high", sev_max(d) == m.HIGH)
+d = fresh("background")
+d.on_exec(10, 9, "/home/levi/.cache/x/run (deleted)", "run", ["run"], "background", {"auid": "1000", "euid": "1000", "tty": "(none)"}, "/")
+check("stale-exe: deleted program in your home → still high", sev_max(d) == m.HIGH)
+m.updated_package = real
+
+d = fresh("background")
+for msg in ("PAM authentication for user: levi", "Captured PAM_AUTHTOK of length 8 bytes"):
+    d.on_journal({"SYSLOG_IDENTIFIER": "gdm-password]", "MESSAGE": msg})
+check("unlock: normal unlock (fingerprint miss + password) → no alert", sev_max(d) == m.INFO and not mails)
+d = fresh("background")
+fail = "pam_unix(gdm-password:auth): authentication failure; logname=levi uid=0 euid=0 tty=/dev/tty1 ruser= rhost=  user=levi"
+d.on_journal({"SYSLOG_IDENTIFIER": "gdm-password]", "MESSAGE": fail})
+check("unlock: one wrong password → digest only", sev_max(d) == m.LOW and not mails)
+d.on_journal({"SYSLOG_IDENTIFIER": "gdm-password]", "MESSAGE": fail}); d.on_journal({"SYSLOG_IDENTIFIER": "gdm-password]", "MESSAGE": fail})
+check("unlock: 3 wrong passwords in 15 min → high alert", sev_max(d) == m.HIGH and len(mails) == 1)
+
 # watched-job failures: no immediate email, but they lead the evening digest
 d = fresh("system")
 d.on_journal({"SYSLOG_IDENTIFIER": "watcher-notify", "MESSAGE": "job-failed unit=system-backup.service scope=system"})
@@ -234,6 +339,35 @@ d = fresh("you")
 d.emit(m.INFO, "sudo", "you ran sudo: ls")
 check("quiet day → no digest email", m.digest_text(d.c, time.time() - 86400, for_email=True) == "")
 
-import shutil; shutil.rmtree(tmp, ignore_errors=True)
+# 12-03: no desktop popups — alerts go to the shell inbox; job results go in the 19:00 digest
+src = open(path).read()
+check("no desktop popups: the watcher never calls notify-send", "notify-send" not in src)
+d = fresh("background"); del d.shell                          # the real inbox writer
+d.emit(m.HIGH, "x", "odd\tthing\nhere", key="inbox1")
+ib = open(m.SHELL_INBOX).read().splitlines()
+check("shell inbox: high alert → one clean 5-field line", len(ib) == 1 and len(ib[0].split("\t")) == 5 and "odd thing here" in ib[0])
+for i in range(m.SHELL_INBOX_KEEP + 5): d.shell(1000 + i, m.HIGH, f"t{i}", "h")
+check(f"shell inbox capped at {m.SHELL_INBOX_KEEP} lines", len(open(m.SHELL_INBOX).readlines()) == m.SHELL_INBOX_KEEP)
+check("shell inbox is readable by Levi's shell", oct(os.stat(m.SHELL_INBOX).st_mode)[-3:] == "644")
+jt = tempfile.mkdtemp(prefix="intent-selftest-jobs-")       # outside STATE (the watcher's own status is skipped)
+ud = f"{jt}/units"; os.makedirs(ud)
+open(f"{ud}/a.service", "w").write(f"[Unit]\nX-Watcher-Name=backup\nX-Watcher-State={jt}/a-result\n")
+open(f"{jt}/a-result", "w").write("2026-12-03T00:01:06-07:00 OK · snapshot 1234\n")
+open(f"{ud}/b.service", "w").write(f"[Unit]\nX-Watcher-Name=verify\nX-Watcher-State={jt}/b-result\n")
+open(f"{jt}/b-result", "w").write("2026-12-03T00:02:05-0700 NOTE · 1 need attention\n  - FIX: thing\nnot indented\n")
+open(f"{ud}/c.service", "w").write(f"[Unit]\nX-Watcher-Name=weekly\nX-Watcher-State={jt}/c-result\n")
+open(f"{jt}/c-result", "w").write("OK old\n"); os.utime(f"{jt}/c-result", (time.time() - 3 * 86400,) * 2)
+open(f"{ud}/d.service", "w").write(f"[Unit]\nX-Watcher-Name=heartbeat\nX-Watcher-State={jt}/d.json\n"); open(f"{jt}/d.json", "w").write("{}\n")
+m.UNIT_DIRS = (ud,); nl = real_nightly(time.time() - 86400); txt = "\n".join(nl)
+check("digest nightly: each job that ran today, ✔/⚠, detail lines kept, old runs left out",
+      "✔ backup" in txt and "OK · snapshot 1234" in txt and "⚠ verify" in txt and "- FIX: thing" in txt
+      and "not indented" not in txt and "weekly" not in txt and "heartbeat" not in txt and "2026-12-03T" not in txt)
+m.nightly_lines = real_nightly
+d = fresh("you")
+body = m.digest_text(d.c, time.time() - 86400, for_email=True)
+check("digest email goes out daily with the nightly results even when there are no alerts", "✔ backup" in body and "⚠ verify" in body)
+m.nightly_lines = lambda t0: []
+
+import shutil; shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(jt, ignore_errors=True)
 print(f"{n - bad}/{n} intent-watcher checks correct")
 sys.exit(1 if bad else 0)

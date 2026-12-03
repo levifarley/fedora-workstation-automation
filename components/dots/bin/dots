@@ -37,7 +37,9 @@ add_tracked() {
 }
 
 save() {
-    init; add_tracked
+    init
+    cmp -s "$HOME/.config/dots/pre-commit" "$GD/hooks/pre-commit" || install -m 755 "$HOME/.config/dots/pre-commit" "$GD/hooks/pre-commit"   # hook in sync with its source
+    add_tracked
     if g diff --cached --quiet; then echo "nothing changed"; return 0; fi
     local msg="${1:-}"
     [ -z "$msg" ] && msg="$(date '+%F %H:%M') auto: $(g diff --cached --name-only | sed "s|^|~/|" | head -5 | paste -sd' ' -)$( [ "$(g diff --cached --name-only | wc -l)" -gt 5 ] && echo ' …')"

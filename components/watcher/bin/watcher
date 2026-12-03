@@ -513,7 +513,6 @@ def cmd_alerts(args):
     if args[:1] == ["setup"]:
         return alerts_setup(conf, cfg)
     if args[:1] == ["test"]:
-        subprocess.run(["notify-send", "-a", "Watcher", "Watcher test", "Desktop notifications work"])
         r = subprocess.run([ALERT, "Watcher test", "Email alerts work. Filter on [system] in the subject."],
                            capture_output=True, text=True) if os.path.exists(ALERT) else None
         if r is not None and r.returncode == 0:
@@ -607,7 +606,6 @@ def cmd_report(jobs, args):
     open(f"{HOME}/.local/state/watcher/last-report", "w").write(summary + "\n")
     if notify:
         body = f"{verdict}\n{ok_n}/{len(hist)} clean nights, {fixed} auto-fixes\nbackup {gib(m.get('backup_bytes'))}, movies {gib(m.get('movies_bytes'))}\nNVMe {m.get('nvme_worn', '?')}% worn · tests: {tests_line[:60]}"
-        subprocess.run(["notify-send", "-a", "Watcher", "Weekly report", body])
         send_alert("Weekly report: " + ("all good" if not problems_ else "attention needed"), body)
 
 
@@ -655,7 +653,6 @@ GUARD_PAUSE = "/etc/claude-code/guard-paused-until"
 def guard_notice(title, level="warning"):
     subprocess.run(["logger", "-t", "claude-audit", "-p", f"user.{level}", "--",
                     json.dumps({"ev": "guard", "act": title, "by": os.environ.get("USER", "?")})])
-    subprocess.run(["notify-send", "-a", "Claude guard", "-i", "security-medium", title])
     send_alert(title, "Recorded in the audit log: watcher claude")
 
 
