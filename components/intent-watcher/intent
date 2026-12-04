@@ -687,6 +687,11 @@ class Daemon:
         return os.path.basename(ex["exe"]) if ex else ""
 
     def on_secret_read(self, paths, exe, comm, pid, ppid, actor, sc):
+        # A known reader still running its pre-update binary (12-04: oo7-daemon across the nightly update) shows as
+        # "<path> (deleted)". Match it as <path> only when rpm confirms a package update replaced that exact file;
+        # anything else keeps the " (deleted)" suffix and stays unknown → alerted.
+        if exe.endswith(" (deleted)") and updated_package(exe[:-len(" (deleted)")]):
+            exe = exe[:-len(" (deleted)")]
         name = os.path.basename(exe) or comm
         if name in NOISY_READERS or sc.get("auid") in ("4294967295", "unset"): return
         for p in paths:

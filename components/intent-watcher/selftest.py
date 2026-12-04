@@ -280,6 +280,20 @@ check("stale-exe: deleted program that no package update explains → still high
 d = fresh("background")
 d.on_exec(10, 9, "/home/levi/.cache/x/run (deleted)", "run", ["run"], "background", {"auid": "1000", "euid": "1000", "tty": "(none)"}, "/")
 check("stale-exe: deleted program in your home → still high", sev_max(d) == m.HIGH)
+# 12-04: oo7-daemon kept running its pre-update binary after the nightly update → hourly keyring-read alerts
+KR = f"{H}/.local/share/keyrings/v1/login.keyring"
+d = fresh("background")
+m.updated_package = lambda p: "oo7-daemon-0.7.3-4.fc45" if p == "/usr/libexec/oo7-daemon" else None
+d.on_secret_read([KR], "/usr/libexec/oo7-daemon (deleted)", "oo7-daemon", 10, 1, "background", sc)
+check("FP (12-04): oo7-daemon on its pre-update binary reading its keyring → nothing", sev_max(d) == m.INFO and not mails)
+d = fresh("background")
+m.updated_package = lambda p: None
+d.on_secret_read([KR], "/usr/libexec/oo7-daemon (deleted)", "oo7-daemon", 10, 1, "background", sc)
+check("…but a deleted oo7-daemon no package update explains → still high", sev_max(d) == m.HIGH)
+d = fresh("background")
+m.updated_package = lambda p: "x-1-1" if p == "/usr/bin/python3.14" else None
+d.on_secret_read([KR], "/usr/bin/python3.14 (deleted)", "python3", 10, 1, "background", sc)
+check("…and an updated program that isn't a known reader → still high", sev_max(d) == m.HIGH)
 m.updated_package = real
 
 d = fresh("background")
