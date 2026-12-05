@@ -1,0 +1,19 @@
+#!/bin/bash
+# Installed root-owned as /usr/local/libexec/claude-session. Levi's `claude` shim runs it as the claude user:
+#   sudo -u claude /usr/local/libexec/claude-session <dir> [claude args…]
+#   sudo -u claude /usr/local/libexec/claude-session --check      (= claude-access check, as claude)
+# Sudoers allows exactly this one program for levi → claude, nothing else.
+set -euo pipefail
+[ "$(id -un)" = claude ] || { echo "claude-session: must run as the claude user" >&2; exit 1; }
+export HOME=/home/claude USER=claude LOGNAME=claude SHELL=/bin/bash
+export PATH="/home/claude/.local/bin:/home/levi/.local/bin:/usr/local/bin:/usr/bin:/bin"
+umask 002
+if [ "${1:-}" = --check ]; then shift; exec /usr/local/libexec/claude-access check "$@"; fi
+want="${1:-/home/claude}"; shift || true
+dir=$(realpath -e -- "$want" 2>/dev/null || echo /home/claude)
+case "$dir/" in
+  /home/levi/Projects/*|/home/claude/*) ;;
+  *) dir=/home/claude ;;                       # anywhere else in Levi's home → start in Claude's own home
+esac
+cd "$dir" 2>/dev/null || cd /home/claude
+exec /home/claude/.local/bin/claude "$@"

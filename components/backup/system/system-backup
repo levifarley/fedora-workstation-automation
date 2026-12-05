@@ -90,10 +90,12 @@ run_backup() {
     as_user env HOME="$UH" XDG_RUNTIME_DIR="/run/user/$UID_" /usr/local/bin/system-backup manifest
 
     log "Running restic backup -> $MAIN_REPO"
+    # + the claude user's home (Claude Code's memory, skills, settings, staged edits; its login + program are excluded)
+    local paths=("$UH" "$STAGE"); [ -d /home/claude ] && paths+=(/home/claude)
     local attempt rc=1
     for attempt in 1 2 3; do       # Drive throws transient 500s; restic reuses data already uploaded
         rc=0
-        restic -o rclone.connections=2 backup "$UH" "$STAGE" \
+        restic -o rclone.connections=2 backup "${paths[@]}" \
             --one-file-system --exclude-caches --exclude-file "$CONF/excludes" \
             --tag nightly --host "$(hostname)" --verbose=1 || rc=$?
         [ $rc -eq 0 ] || [ $rc -eq 3 ] && break

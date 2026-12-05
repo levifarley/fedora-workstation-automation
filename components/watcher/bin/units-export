@@ -1,0 +1,59 @@
+#!/usr/bin/python3 -I
+"""units-export — read-only snapshot of Levi's user systemd units for the `claude` user (watcher as Claude).
+group: System care
+
+usage:
+  units-export                     write ~/.local/state/units/user.json now (normally run by units-export.timer/.path)
+
+Runs as levi (user units units-export.{service,timer,path}). Claude can't reach Levi's user manager, so this writes a
+fixed allowlist of status properties for every unit in ~/.config/systemd/user (+ anything failed) where Claude can read
+it. It takes NO input: the .path trigger (a file Claude touches in its own home) only makes it run sooner.
+Never exported: Environment*, Exec* command lines, the manager environment, anything outside the property list.
+"""
+import glob, json, os, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+OUT_DIR = f"{HOME}/.local/state/units"
+UNIT_DIR = f"{HOME}/.config/systemd/user"
+EXTRA = ["docker.service", "docker.socket"]          # rootless Docker (package unit, checked by the security tests)
+PROPS = ["Id", "Description", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState",
+         "TriggeredBy", "Triggers", "ActiveEnterTimestamp", "InactiveEnterTimestamp",
+         "ExecMainStartTimestamp", "ExecMainExitTimestamp", "ExecMainStatus", "NRestarts",
+         "NextElapseUSecRealtime", "LastTriggerUSec", "TimersCalendar", "TimersMonotonic", "Paths"]
+
+
+def sysctl(*a):
+    r = subprocess.run(["systemctl", "--user", "--no-pager", *a], capture_output=True, text=True, timeout=30)
+    return r.stdout
+
+
+def main():
+    if os.geteuid() != os.stat(HOME).st_uid:
+        sys.exit("units-export: run as the owner of this home (levi)")
+    units = sorted({os.path.basename(f) for f in glob.glob(f"{UNIT_DIR}/*.*")
+                    if f.rsplit(".", 1)[-1] in ("service", "timer", "path", "socket") and "@" not in os.path.basename(f)}
+                   | set(EXTRA))
+    failed = [l.split()[0] for l in sysctl("--failed", "--plain", "--no-legend").splitlines() if l.split()]
+    units = sorted(set(units) | set(failed))
+    out, cur = {}, {}
+    for l in (sysctl("show", "--property=" + ",".join(PROPS), *units) + "\n").splitlines():
+        if not l.strip():
+            if cur.get("Id"): out[cur["Id"]] = cur
+            cur = {}
+            continue
+        k, _, v = l.partition("=")
+        if k in PROPS: cur[k] = v
+    if cur.get("Id"): out[cur["Id"]] = cur
+    data = {"generated": time.time(), "props": PROPS, "units": out, "failed": failed}
+    os.makedirs(OUT_DIR, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=OUT_DIR, prefix=".user.json.")
+    with os.fdopen(fd, "w") as f: json.dump(data, f, indent=1)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, f"{OUT_DIR}/user.json")              # atomic: readers never see half a file
+    with open(f"{OUT_DIR}/last", "w") as f:
+        f.write(f"OK {time.strftime('%Y-%m-%dT%H:%M:%S%z')} · {len(out)} units, {len(failed)} failed\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

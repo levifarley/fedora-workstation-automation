@@ -242,12 +242,23 @@ ph_identity() {
 }
 
 ph_installers() {
-    # each installer is re-runnable; order matters (backup → update/nightly → snapshots → watcher → guard)
+    # each installer is re-runnable; order matters (backup → update/nightly → snapshots → watcher → guard → claude user)
     local i
-    for i in backup/install.sh update/install.sh snapshots/install.sh watcher/install.sh claude-guard/install.sh; do
+    for i in backup/install.sh update/install.sh snapshots/install.sh watcher/install.sh claude-guard/install.sh claude-user/install.sh; do
+        [ -f "$HOME/.config/$i" ] || { note "$i not in the backup — skipped"; continue; }
         say "  installer $i"
         bash "$HOME/.config/$i" </dev/null 2>&1 | tee -a "$LOG" | tail -3 || note "$i reported a problem (see $LOG)"
     done
+    # the claude user's home (Claude Code's memory/skills/settings/staged edits) — the user now exists (uid 1500, same
+    # as in the backup). Never the cutover itself: that needs Claude Code installed for claude and Levi's /login.
+    if [ -d "$STAGE/home/claude" ] && getent passwd claude >/dev/null; then
+        say "  /home/claude (Claude's memory + settings)"
+        sudo rsync -aHAX --exclude '.claude/.credentials.json' --exclude '.local/share/claude/' "$STAGE/home/claude/" /home/claude/ \
+            || note "restoring /home/claude failed (see $LOG)"
+        if sudo test -e /home/claude/.claude/.cutover-done; then
+            note "Claude Code ran as the claude user: sudo -u claude -i bash -c 'curl -fsSL https://claude.ai/install.sh | bash', then ~/.config/claude-user/install.sh --cutover, log out/in, claude → /login (its memory is already back)"
+        fi
+    fi
     # firewall: make sure it's on (Workstation has it on; minimal installs don't), then apply the tight laptop zone
     if rpm -q firewalld >/dev/null || sudo dnf install -y firewalld; then
         sudo systemctl enable --now firewalld && bash "$HOME/.config/watcher/firewall-laptop-zone.sh" </dev/null | tail -2

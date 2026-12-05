@@ -1,0 +1,13 @@
+[Unit]
+X-Watcher-Name=units-export
+X-Watcher-State=/home/levi/.local/state/units/last
+X-Watcher-MaxAge=1h
+OnFailure=watcher-notify@%n.service
+Description=Read-only snapshot of the user units for the claude user (watcher as Claude)
+
+[Service]
+ExecCondition=/usr/local/bin/watcher-gate units-export
+Type=oneshot
+ExecStart=%h/.local/bin/units-export
+NoNewPrivileges=yes
+TimeoutStartSec=2min

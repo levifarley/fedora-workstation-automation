@@ -1,0 +1,4 @@
+#!/bin/bash
+# Levi's `claude` command: Claude Code runs as the separate `claude` user (~/Documents/claude-user-design.md).
+# Installed by ~/.config/claude-user/install.sh --cutover; undo with --rollback.
+exec sudo -u claude /usr/local/libexec/claude-session "$PWD" "$@"

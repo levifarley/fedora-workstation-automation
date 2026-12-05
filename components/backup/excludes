@@ -36,3 +36,11 @@ __pycache__
 /home/levi/.local/state/backup
 # restore-rehearsal VM disks (throwaway; also its own subvolume)
 /home/levi/.local/share/rehearsal
+# --- the claude user (Claude Code runs as it since 12-2026; ~/Documents/claude-user-design.md) ---
+# memory, skills, settings and staged edits are backed up; its login token and the program are not (re-login + reinstall)
+/home/claude/.claude/.credentials.json
+/home/claude/.local/share/claude
+/home/claude/.cache
+/home/claude/.claude/cache
+/home/claude/.claude/downloads
+/home/claude/.npm/_cacache

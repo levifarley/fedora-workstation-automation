@@ -39,3 +39,5 @@
 ~/.config/intent-watcher
 ~/Documents/claude-user-design.md
 ~/.claude/statusline.sh
+~/.config/claude-user
+~/.local/bin/units-export

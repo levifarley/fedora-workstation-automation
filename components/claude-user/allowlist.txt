@@ -1,0 +1,64 @@
+# What the `claude` user may touch in /home/levi (design: ~/Documents/claude-user-design.md).
+# Applied by install.sh as ACLs for group levi-claude; asserted by `claude-access check`.
+#   r  <path>   read (recursive for folders; new files inherit read)      — also promotable
+#   ro <path>   read only, never promotable (results/state)
+#   rw <path>   read + write (recursive, inherited)
+#   no <path>   must stay unreadable even inside an r folder (secrets)
+# Paths are relative to /home/levi. Everything not listed: no access (/home/levi is 0700 + traverse-only ACL).
+
+rw Projects
+
+r  .config/backup
+r  .config/update
+r  .config/snapshots
+r  .config/watcher
+r  .config/remote
+r  .config/disk-health
+r  .config/deadman
+r  .config/claude-guard
+r  .config/intent-watcher
+r  .config/dots
+r  .config/claude-projects
+r  .config/claude-user
+r  .config/systemd/user
+r  .local/bin
+r  .local/lib/levi
+r  .bashrc.d
+r  Documents/System-Architecture.md
+r  Documents/claude-user-design.md
+
+# only our tools' state (12-04 review: the whole folder exposed less history, Showtime history, Kleopatra state, dnf logs)
+ro .local/state/watcher
+ro .local/state/backup
+ro .local/state/update
+ro .local/state/tests
+ro .local/state/system-restore
+ro .local/state/units
+ro .local/state/rehearsal
+ro .local/state/movies-backup
+ro .local/state/disk-health
+ro .local/state/claude-user
+ro .local/state/guard-v2
+no .local/state/lesshst
+no .local/state/showtime
+no .local/state/kleopatrastaterc
+no .local/state/dnf5.log
+
+no .config/watcher/smtp-netrc
+no .config/watcher/ntfy-topic
+no .config/watcher/healthchecks-url
+no .config/watcher/alerts.conf
+no .ssh
+no .config/gh
+no .claude
+no .local/share/keyrings
+no .gnupg
+no .mozilla
+no .config/google-chrome
+no .config/chromium
+no .config/rclone
+
+# canaries: world-readable on purpose (install.sh creates them) — prove pass-through folders don't leak by name
+no .claude-access-canary
+no .config/.claude-access-canary
+no .local/.claude-access-canary

@@ -27,13 +27,19 @@ put .config/watcher/firewall-laptop-zone.sh     watcher/firewall-laptop-zone.sh
 for f in watcher-notify watcher-gate watcher-fix watcher-alert watcher-notify@.service watcher-verify.service; do
     put ".config/watcher/system/$f"             "watcher/system/$f"
 done
-for f in watcher-report.service watcher-report.timer systest.service systest.timer install-smoke.service install-smoke.timer; do
+put .local/bin/units-export                     watcher/bin/units-export       # read-only user-unit snapshot for the claude user
+for f in watcher-report.service watcher-report.timer systest.service systest.timer install-smoke.service install-smoke.timer \
+         units-export.service units-export.timer units-export.path; do
     put ".config/systemd/user/$f"               "watcher/systemd-user/$f"
 done
 
 # --- claude-guard: the AI guardrail
 for f in claude-guard selftest.py install.sh managed-settings.json; do put ".config/claude-guard/$f" "claude-guard/$f"; done
 put .claude/statusline.sh                       claude-guard/statusline.sh     # guard state in Claude Code's status line
+
+# --- claude-user: the agent as its own Unix user (allow-list ACLs, launcher, staging + promote)
+for f in README.md allowlist.txt install.sh claude-session claude-shim claude-access promote selftest.py claude-md.txt; do
+    put ".config/claude-user/$f" "claude-user/$f"; done
 
 # --- shared interactive UI layer (watcher app, guard console, …)
 put .local/lib/levi/tui.py                      shared/tui.py

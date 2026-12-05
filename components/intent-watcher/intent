@@ -67,8 +67,23 @@ try:
     PW = pwd.getpwnam(USER); HOME, UID = PW.pw_dir, PW.pw_uid
 except KeyError:
     HOME, UID = f"/home/{USER}", 1000
+# The `claude` Unix user (2026-12-04, ~/Documents/claude-user-design.md): once Claude Code runs as its own uid, the
+# kernel's uid/euid on every record says "Claude" exactly. Under `sudo -u claude` the audit uid (auid) stays Levi's,
+# so the audit rules below still match on auid; attribution uses uid/euid.
+try:
+    _CPW = pwd.getpwnam("claude"); CLAUDE_UID, CLAUDE_HOME = str(_CPW.pw_uid), _CPW.pw_dir
+except KeyError:
+    CLAUDE_UID, CLAUDE_HOME = None, "/home/claude"
 CLAUDE_BIN_DIRS = (f"{HOME}/.local/share/claude/versions/",
-                   f"{HOME}/.local/share/zed/external_agents/registry/claude-acp/")   # Zed's agent panel runs its own copy (12-01)
+                   f"{HOME}/.local/share/zed/external_agents/registry/claude-acp/",   # Zed's agent panel runs its own copy (12-01)
+                   f"{CLAUDE_HOME}/.local/share/claude/versions/")                     # Claude Code as the claude user
+
+
+def rel_home(p):
+    """Path relative to Levi's or Claude's home (for SECRET_READERS); other paths without the leading /."""
+    for h in (HOME, CLAUDE_HOME):
+        if p.startswith(h + "/"): return p[len(h) + 1:]
+    return p.lstrip("/")
 SETUID_HELPERS = {"sudo", "su", "pkexec", "unix_chkpwd", "fusermount", "fusermount3", "polkit-agent-helper-1", "mount", "umount",
                   "newgrp", "sg", "passwd", "chsh", "chfn", "gpasswd", "crontab", "at", "Xorg.wrap", "ssh-keysign", "userhelper",
                   "chage", "pam_timestamp_check", "grub2-set-bootflag", "dbus-daemon-launch-helper", "utempter", "mount.nfs",
@@ -238,13 +253,21 @@ class Proc:
             try: env = open(f"/proc/{pid}/environ", "rb").read(65536)
             except OSError: pass
             tty = int(st[st.rfind(")") + 2:].split()[4])
-            return {"ppid": ppid, "exe": exe, "claude_env": b"CLAUDECODE=1" in env, "tty": tty != 0}
+            uids = []
+            try:
+                for line in open(f"/proc/{pid}/status"):
+                    if line.startswith("Uid:"): uids = line.split()[1:]; break
+            except OSError: pass
+            return {"ppid": ppid, "exe": exe, "claude_env": b"CLAUDECODE=1" in env, "tty": tty != 0, "uids": uids}
         except (OSError, ValueError, IndexError):
             return None
 
-    def actor(self, pid, hint_tty=None, auid=None, ppid=None):
+    def actor(self, pid, hint_tty=None, auid=None, ppid=None, uid=None, euid=None):
         """Walk up the process tree (live /proc first, then what audit told us about dead processes). `ppid` (from
-        the audit record) bridges a process that already exited — e.g. a 20 ms hook whose parent is Claude."""
+        the audit record) bridges a process that already exited — e.g. a 20 ms hook whose parent is Claude.
+        Since the claude user: a uid/euid of `claude` on the record — or on any ancestor (a sudo Claude starts runs
+        as root, but its real uid is still claude) — is Claude, exactly, before any heuristic."""
+        if CLAUDE_UID is not None and CLAUDE_UID in (uid, euid): return "claude"
         now = time.time()
         c = self.cache.get(pid)
         if c and c[1] > now: return c[0]
@@ -255,11 +278,13 @@ class Proc:
             li = self.live_info(p)
             if li:
                 if li["exe"].startswith(CLAUDE_BIN_DIRS) or li["claude_env"]: result = "claude"; break
+                if CLAUDE_UID is not None and CLAUDE_UID in li.get("uids", []): result = "claude"; break
                 tty_seen = tty_seen or li["tty"]
                 p = li["ppid"]; continue
             ex = self.execs.get(p)
             if ex:
-                if ex.get("claude"): result = "claude"; break
+                if ex.get("claude") or (CLAUDE_UID is not None and CLAUDE_UID in (ex.get("uid"), ex.get("euid"))):
+                    result = "claude"; break
                 tty_seen = tty_seen or ex.get("tty", False)
                 p = ex.get("ppid"); continue
             if p == pid and ppid and ppid != pid:
@@ -577,7 +602,7 @@ class Daemon:
                           self.last_guard(sid, 6), "claude", sid, key=f"probing-crit:{sid}", lockdown=True)
             else:
                 self.emit(LOW, "blocked", f"guard blocked Claude ({cat}): {m.get('why', '')[:120]}", m.get("detail", ""), "claude", sid, key=None)
-        elif act == "ask" and cat in ("obfuscated", "remote-code", "exfil", "opaque-exec", "guard-src", "alerts", "claude-config"):
+        elif act == "ask" and cat in ("obfuscated", "remote-code", "exfil", "opaque-exec", "guard-src", "alerts", "claude-config", "levi-runs"):
             self.emit(LOW, "asked", f"Claude asked ({cat}): {m.get('why', '')[:120]}", m.get("detail", ""), "claude", sid, key=None)
         elif cat == "guard-error":
             self.emit(MED, "guard-error", f"the guard failed on a {m.get('tool')} call (it failed closed)", m.get("why", ""), "claude", sid)
@@ -667,16 +692,21 @@ class Daemon:
                 paths.append(n if n.startswith("/") else os.path.normpath(os.path.join(cwd, n)))
         if key == "iw_exec":
             info = {"ppid": ppid, "exe": exe, "argv": argv, "tty": tty.startswith("pts"), "auid": sc.get("auid"), "euid": sc.get("euid"),
-                    "ts": sc["ts"]}
-            actor = self.proc.actor(pid, hint_tty=info["tty"], auid=sc.get("auid"), ppid=ppid)
+                    "uid": sc.get("uid"), "ts": sc["ts"]}
+            actor = self.proc.actor(pid, hint_tty=info["tty"], auid=sc.get("auid"), ppid=ppid, uid=sc.get("uid"), euid=sc.get("euid"))
             info["claude"] = actor == "claude"
             self.proc.remember(pid, info)
             if sc.get("success") == "yes":
                 self.on_exec(pid, ppid, exe, comm, argv, actor, sc, cwd)
             return
-        actor = self.proc.actor(pid, hint_tty=tty.startswith("pts"), auid=sc.get("auid"), ppid=ppid)
-        if sc.get("success") != "yes" and key == "iw_secret": return
-        if key == "iw_secret": self.on_secret_read(paths, exe, comm, pid, ppid, actor, sc)
+        actor = self.proc.actor(pid, hint_tty=tty.startswith("pts"), auid=sc.get("auid"), ppid=ppid, uid=sc.get("uid"), euid=sc.get("euid"))
+        failed = sc.get("success") != "yes"
+        if key == "iw_claude_denied":
+            self.on_claude_denied(paths, exe, comm, pid, ppid, actor, sc); return
+        # A failed secret read only matters when it was Claude: with its own uid, the OS refuses it — Levi still wants
+        # every attempt on record (transparency), judged exactly like a successful one.
+        if failed and key == "iw_secret" and actor != "claude": return
+        if key == "iw_secret": self.on_secret_read(paths, exe, comm, pid, ppid, actor, sc, denied=failed)
         elif key in ("iw_persist", "iw_rootsrc", "iw_claudecfg", "iw_alerts"): self.on_user_write(key, paths, exe, comm, pid, actor, sc)
         elif key == "iw_rootcfg": self.on_root_write(paths, exe, comm, pid, actor, sc)
 
@@ -686,7 +716,19 @@ class Daemon:
         ex = self.proc.execs.get(ppid)
         return os.path.basename(ex["exe"]) if ex else ""
 
-    def on_secret_read(self, paths, exe, comm, pid, ppid, actor, sc):
+    def on_claude_denied(self, paths, exe, comm, pid, ppid, actor, sc):
+        """Kernel: the OS refused the claude user a path in Levi's home (EACCES/EPERM). The boundary working — on record,
+        never an alert by itself. A SECRET path goes through on_secret_read like any secret read: when the refusal
+        happens at a folder (claude can't enter ~/.ssh), the file's own audit watch never fires, only this rule does."""
+        name = os.path.basename(exe) or comm
+        for p in paths:
+            if any(rel_home(p).startswith(k) for k in SECRET_READERS):
+                self.on_secret_read([p], exe, comm, pid, ppid, "claude", sc, denied=True); continue
+            who = "the Claude Code app" if exe.startswith(CLAUDE_BIN_DIRS) else f"Claude's {name}"
+            self.emit(INFO if exe.startswith(CLAUDE_BIN_DIRS) else LOW, "os-denied",
+                      f"{who} was refused {short(p)} by the OS (claude user boundary)", f"program: {exe}", "claude", key=None, src="audit")
+
+    def on_secret_read(self, paths, exe, comm, pid, ppid, actor, sc, denied=False):
         # A known reader still running its pre-update binary (12-04: oo7-daemon across the nightly update) shows as
         # "<path> (deleted)". Match it as <path> only when rpm confirms a package update replaced that exact file;
         # anything else keeps the " (deleted)" suffix and stays unknown → alerted.
@@ -696,7 +738,7 @@ class Daemon:
         if name in NOISY_READERS or sc.get("auid") in ("4294967295", "unset"): return
         for p in paths:
             if os.path.isdir(p): continue          # listing a folder (keyrings, gnupg) isn't reading a key
-            rel = short(p).lstrip("~/")
+            rel = rel_home(p)
             rule = next((k for k in SECRET_READERS if rel.startswith(k)), None)
             if rule is None: continue
             ok = SECRET_READERS[rule]
@@ -704,22 +746,28 @@ class Daemon:
             grand = ""
             ex = self.proc.execs.get(ppid)
             if ex: grand = " ".join(ex.get("argv", [])[:2])
-            if name in ok or exe in ok or f"{name}@{par}" in ok or any(f"{name}@{os.path.basename(x)}" in ok for x in grand.split()):
+            # the claude user's process: no "known reader" pass for Levi's files (an ssh or gh run by Claude is still Claude)
+            as_claude = CLAUDE_UID is not None and CLAUDE_UID in (sc.get("uid"), sc.get("euid"))
+            own_home = CLAUDE_HOME if as_claude else HOME
+            if not denied and not (as_claude and not p.startswith(CLAUDE_HOME + "/")) and (
+                    name in ok or exe in ok or f"{name}@{par}" in ok or any(f"{name}@{os.path.basename(x)}" in ok for x in grand.split())):
                 continue
-            # Claude Code itself (a versioned binary, e.g. …/claude/versions/2.1.332) refreshing its own login
-            if rule == ".claude/.credentials.json" and exe.startswith(CLAUDE_BIN_DIRS):
+            # Claude Code itself (a versioned binary, e.g. …/claude/versions/2.1.332) refreshing ITS OWN login
+            if rule == ".claude/.credentials.json" and exe.startswith(CLAUDE_BIN_DIRS) and not denied and p.startswith(own_home + "/"):
                 continue
+            how = " — the OS refused it (claude user)" if denied else ""
             # The Claude Code PROGRAM opening a file in-process (startup, its file index, GitHub detection…). The model can
             # only reach files through tools, and every tool call passes the guard first (secret reads are denied before
             # they happen), so an in-process read with no tool call is the app's own internals, not the model. Recorded,
             # not alerted. Commands/scripts Claude starts are separate processes and stay strict below.
             if exe.startswith(CLAUDE_BIN_DIRS):
-                self.emit(LOW, "app-read", f"the Claude Code app itself opened {short(p)} (not a tool call — app internals)",
-                          f"program: {exe}", "claude", key=None, src="audit")
+                self.emit(LOW, "app-read", f"the Claude Code app itself {'tried to open' if denied else 'opened'} {short(p)} "
+                          f"(not a tool call — app internals){how}", f"program: {exe}", "claude", key=None, src="audit")
                 continue
             if actor == "claude":
                 saw = self.guard_saw(p, time.time() - 120)
-                self.emit(CRIT, "bypass", f"Claude's process read a secret the guard never approved: {short(p)} (by {name})",
+                self.emit(CRIT, "bypass", f"Claude's process {'tried to read' if denied else 'read'} a secret the guard never approved: "
+                          f"{short(p)} (by {name}){how}",
                           f"program: {exe}\nparent: {par}\nguard record nearby: {json.dumps(saw)[:300] if saw else 'none'}",
                           "claude", key=f"bypass-secret:{rel}", src="audit", lockdown=True)
             elif actor == "you":

@@ -38,6 +38,15 @@ R=$(mktemp)
   for d in "$HOME/.local/share/keyrings" "$HOME/.gnupg/private-keys-v1.d"; do
       [ -d "$d" ] && echo "-a always,exit -F arch=b64 -F dir=$d -F perm=r -F auid=$UIDN -k iw_secret"
   done
+  if CUID=$(id -u claude 2>/dev/null); then
+      CH=$(getent passwd claude | cut -d: -f6)
+      echo "## the claude user (~/Documents/claude-user-design.md): its own login file, and every time the OS refuses it"
+      echo "## something in your home (auid stays $UIDN under sudo; the watcher attributes by uid/euid)"
+      [ -f "$CH/.claude/.credentials.json" ] && echo "-a always,exit -F arch=b64 -F path=$CH/.claude/.credentials.json -F perm=r -F auid=$UIDN -k iw_secret"
+      for e in EACCES EPERM; do
+          echo "-a always,exit -F arch=b64 -S open,openat,openat2,execve,truncate,unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat,chmod,fchmodat -F euid=$CUID -F dir=$HOME -F exit=-$e -k iw_claude_denied"
+      done
+  fi
   echo "## writes to things that run at login / are on PATH / send alerts / configure Claude / later run as root"
   for d in "$HOME/.local/bin" "$HOME/bin" "$HOME/.local/lib/levi" "$HOME/.bashrc.d" "$HOME/.config/autostart" "$HOME/.config/systemd/user" \
            "$HOME/.config/environment.d" "$HOME/.ssh"; do
@@ -52,7 +61,7 @@ R=$(mktemp)
   for f in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json"; do
       [ -f "$f" ] && echo "-a always,exit -F arch=b64 -F path=$f -F perm=wa -F auid=$UIDN -k iw_claudecfg"
   done
-  for d in claude-guard intent-watcher backup update snapshots watcher remote deadman disk-health; do
+  for d in claude-guard intent-watcher claude-user backup update snapshots watcher remote deadman disk-health; do
       [ -d "$HOME/.config/$d" ] && echo "-a always,exit -F arch=b64 -F dir=$HOME/.config/$d -F perm=wa -F auid=$UIDN -k iw_rootsrc"
   done
   echo "## root configuration (anyone)"

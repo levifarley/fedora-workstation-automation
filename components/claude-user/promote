@@ -1,0 +1,189 @@
+#!/usr/bin/python3 -I
+"""promote — Levi copies Claude's staged edits into the live files (Claude never writes anything you execute).
+
+  promote              list staged files, show each diff, ask y/n/q per file
+  promote <path>…      only these (live paths like ~/.local/bin/backup, or stage paths)
+  promote --all        show every diff, then one confirmation for all
+  promote --list       just list what's staged
+
+Claude writes /home/claude/stage/<path relative to /home/levi>. Only `r` entries of the allowlist
+(~/.config/claude-user/allowlist.txt) can be promoted; symlinks, setuid/setgid, devices, `no` secrets refused.
+Each promoted file is logged (journal tag claude-promote) and its stage copy removed.
+Design: ~/Documents/claude-user-design.md"""
+import grp
+import difflib, os, stat, subprocess, sys
+
+LEVI = "/home/levi"
+STAGE = "/home/claude/stage"
+ALLOW = os.path.join(LEVI, ".config/claude-user/allowlist.txt")
+C = sys.stdout.isatty()
+LOG = True          # selftest turns this off
+ACL = True          # copy the live file's ACL onto its replacement
+col = lambda code, s: f"\033[{code}m{s}\033[0m" if C else s
+
+
+def rules():
+    out = []
+    for line in open(ALLOW):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            k, _, rel = line.partition(" ")
+            out.append((k, rel.strip()))
+    return out
+
+
+def under(rel, base):
+    return rel == base or rel.startswith(base + "/")
+
+
+def why_not(rel):
+    rs = rules()
+    if any(k == "no" and under(rel, b) for k, b in rs):
+        return "a secret path"
+    if not any(k == "r" and under(rel, b) for k, b in rs):
+        return "not a promotable (r) path in the allowlist"
+    return None
+
+
+def read_stage(src):
+    """Open the staged file ONCE, safely, and return (bytes, executable?) or a refusal string.
+    O_NOFOLLOW + checks on the open fd, so Claude can't swap in a symlink (e.g. to ~/.ssh) between review and copy;
+    the same bytes are shown in the diff and written live."""
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        return "a symlink" if e.errno == 40 else f"can't open ({e.strerror})"
+    try:
+        real = os.readlink(f"/proc/self/fd/{fd}")
+        st = os.fstat(fd)
+        if not real.startswith(STAGE + "/"):
+            return f"resolves outside the stage ({real})"
+        if not stat.S_ISREG(st.st_mode):
+            return "not a regular file"
+        if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            return "setuid/setgid"
+        if st.st_nlink > 1:
+            return "hard-linked"
+        if st.st_size > 4 << 20:
+            return "bigger than 4 MiB"
+        with os.fdopen(os.dup(fd), "rb") as f:
+            return f.read(), bool(st.st_mode & 0o100)
+    finally:
+        os.close(fd)
+
+
+def staged():
+    for d, dirs, files in os.walk(STAGE, followlinks=False):
+        dirs.sort()
+        for f in sorted(files):
+            src = os.path.join(d, f)
+            yield os.path.relpath(src, STAGE), src
+
+
+def show(rel, data):
+    dst = os.path.join(LEVI, rel)
+    try:
+        with open(dst, "rb") as f:
+            old_b, note = f.read(), ""
+    except FileNotFoundError:
+        old_b, note = b"", "(new file)"
+    print(col("1", f"\n━━ ~/{rel} ") + note)
+    try:
+        old, new = old_b.decode().splitlines(keepends=True), data.decode().splitlines(keepends=True)
+    except UnicodeDecodeError:
+        print("  binary file — refusing (promote text only)"); return False
+    if old_b == data and note == "":
+        print("  identical to live"); return None
+    for l in difflib.unified_diff(old, new, f"live ~/{rel}", f"stage ~/{rel}"):
+        l = l.rstrip("\n")
+        print(col("32", l) if l.startswith("+") and not l.startswith("+++") else
+              col("31", l) if l.startswith("-") and not l.startswith("---") else
+              col("36", l) if l.startswith("@@") else l)
+    return True
+
+
+def keep_acl(old, new):
+    """The replaced file keeps its ACL. A file allow-listed on its own inside a pass-through folder (~/Documents/*.md)
+    would otherwise inherit that folder's default "no access for claude" on every promote (found 12-04)."""
+    if not os.path.exists(old) or not ACL: return
+    try:
+        acl = subprocess.run(["getfacl", "-p", "--omit-header", old], capture_output=True, text=True, timeout=10).stdout
+        if acl: subprocess.run(["setfacl", "--set-file=-", new], input=acl, text=True, timeout=10, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def copy(rel, src, data, exe):
+    dst = os.path.join(LEVI, rel)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    mode = os.stat(dst).st_mode & 0o777 if os.path.exists(dst) else (0o755 if exe else 0o644)
+    tmp = dst + ".promote-tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as g:
+        g.write(data)
+    os.chmod(tmp, mode)
+    keep_acl(dst, tmp)
+    os.replace(tmp, dst)
+    try:
+        os.unlink(src)
+    except OSError:
+        pass
+    LOG and subprocess.run(["logger", "-t", "claude-promote", f"promoted ~/{rel} by {os.environ.get('USER', '?')}"], check=False)
+    print(col("32", f"  ✔ promoted ~/{rel}"))
+
+
+def main(a):
+    if os.geteuid() != os.stat(LEVI).st_uid:
+        sys.exit("promote: run as levi (it writes your live files)")
+    if not os.path.isdir(STAGE):
+        if os.path.isdir(os.path.dirname(STAGE)) or os.path.exists(STAGE) or not os.access("/home/claude", os.X_OK):
+            if "levi-claude" not in [grp.getgrgid(g).gr_name for g in os.getgroups()]:
+                sys.exit(f"promote: can't open {STAGE}: this login doesn't have the levi-claude group yet — "
+                         "log out and back in (or reboot); right now: sg levi-claude -c promote")
+        sys.exit(f"promote: {STAGE} not found (claude-user not installed?)")
+    if a[:1] in (["-h"], ["--help"]):
+        print(__doc__); return 0
+    items = list(staged())
+    want = [x for x in a if not x.startswith("--")]
+    if want:
+        keys = set()
+        for w in want:
+            p = os.path.abspath(os.path.expanduser(w))
+            keys.add(os.path.relpath(p, STAGE) if p.startswith(STAGE + "/") else os.path.relpath(p, LEVI))
+        items = [(r, s) for r, s in items if r in keys]
+    if not items:
+        print("promote: nothing staged" + (" for those paths" if want else "")); return 0
+    ok = []
+    for rel, src in items:
+        reason = why_not(rel)
+        got = read_stage(src) if not reason else reason
+        if isinstance(got, str):
+            print(col("31", f"  ✘ ~/{rel}: refused — {got}")); continue
+        data, exe = got
+        if "--list" in a:
+            print(f"  ~/{rel}"); continue
+        changed = show(rel, data)
+        if changed is None:
+            os.unlink(src); continue
+        if not changed:
+            continue
+        if "--all" in a:
+            ok.append((rel, src, data, exe)); continue
+        ans = input(col("1", "  promote? [y/N/q] ")).strip().lower()
+        if ans == "q":
+            break
+        if ans == "y":
+            copy(rel, src, data, exe)
+    if ok:
+        ans = input(col("1", f"\npromote all {len(ok)} file(s) above? [y/N] ")).strip().lower()
+        if ans == "y":
+            for item in ok:
+                copy(*item)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (KeyboardInterrupt, EOFError):
+        print(); sys.exit(130)

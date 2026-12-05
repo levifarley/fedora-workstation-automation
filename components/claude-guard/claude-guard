@@ -25,13 +25,36 @@ Lockdown: while root-owned /etc/claude-code/lockdown exists (set by the intent w
 `guard unlock`), only read-only tools are allowed.   `guard` (alias `intent`) is Levi's console for all of it.
 Emergency off-switch:  sudo rm /etc/claude-code/managed-settings.json
 """
-import glob, json, os, re, socket, subprocess, sys, time
+import glob, json, os, pwd, re, socket, subprocess, sys, time
 from urllib.parse import urlsplit
 
 VERSION = 2
-HOME = os.path.expanduser("~")
+# Two homes (2026-12-04, claude user — ~/Documents/claude-user-design.md):
+#  HOME       = the PROTECTED home: Levi's, whose secrets/startup files/sources the rules are about. Once Claude Code runs
+#               as the `claude` user this is NOT $HOME: it comes from root-owned /etc/claude-code/protected-home.
+#  SHELL_HOME = what ~ and $HOME mean inside Claude's own commands (the user Claude runs as).
+# Before the claude user exists both are the same. (GUARD_* globals: only the selftest sets them, via runpy.)
+PROTECTED_HOME_FILE = "/etc/claude-code/protected-home"
+CLAUDE_USER_REQUIRED = globals().get("GUARD_CLAUDE_USER_REQUIRED") or "/etc/claude-code/claude-user-required"  # root-owned, cutover
+
+
+def _protected_home():
+    try:
+        st = os.stat(PROTECTED_HOME_FILE)
+        if st.st_uid == 0 and not st.st_mode & 0o022:
+            p = open(PROTECTED_HOME_FILE).read(200).strip()
+            if p.startswith("/") and os.path.isdir(p): return os.path.normpath(p)
+    except OSError:
+        pass
+    return os.path.expanduser("~")
+
+
+SHELL_HOME = globals().get("GUARD_SHELL_HOME") or os.path.expanduser("~")
+HOME = globals().get("GUARD_PROTECTED_HOME") or _protected_home()
 USER = os.path.basename(HOME)
 H = re.escape(HOME)
+SH = re.escape(SHELL_HOME)
+TWO_HOMES = SHELL_HOME != HOME
 PAUSE_FILE = "/etc/claude-code/guard-paused-until"
 LOCKDOWN_FILE = "/etc/claude-code/lockdown"
 WATCHER_ON = "/etc/intent-watcher/enabled"          # root-owned marker: the intent watcher does alerting
@@ -40,7 +63,8 @@ WATCHER_ON = "/etc/intent-watcher/enabled"          # root-owned marker: the int
 SERIOUS = {"tamper", "deadman", "destroy"}
 RANK = {"log": 0, "ask": 1, "deny": 2}
 FRESH_SECS = 6 * 3600
-TMP_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", f"/run/user/{os.getuid()}/", f"{HOME}/Downloads/", f"{HOME}/.cache/")
+TMP_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", f"/run/user/{os.getuid()}/", f"{HOME}/Downloads/", f"{HOME}/.cache/",
+            f"{SHELL_HOME}/Downloads/", f"{SHELL_HOME}/.cache/")
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "ToolSearch", "TaskGet", "TaskList", "TaskOutput", "ListMcpResourcesTool",
                    "ReadMcpResourceTool", "ReadMcpResourceDirTool", "McpTaskCheck", "ListAgents"}
 
@@ -54,6 +78,7 @@ GUARD_SRC = [rf"^{H}/\.config/(claude-guard|intent-watcher)(/|$)"]
 # (system-restore runs e.g. watcher/firewall-laptop-zone.sh), and the test suite (weekly job + nightly fixer)
 ROOT_SRC = [rf"^{H}/\.config/[^/]+/install\.sh$", rf"^{H}/\.config/[^/]+/system(/|$)", rf"^{H}/\.config/[^/]+/[^/]+\.sh$",
             rf"^{H}/\.config/watcher/tests\.py$",
+            rf"^{H}/\.config/claude-user(/|$)",      # launcher, checker, sudoers rule, allowlist: installed as root (12-04)
             rf"^{H}/\.config/backup/(system-restore|bootstrap\.sh|migrate-drive-account\.sh|env|excludes)$"]
 PERSIST = [rf"^{H}/(\.local/bin|bin|\.local/lib/levi)(/|$)", rf"^{H}/\.bashrc(\.d(/|$)|$)",
            rf"^{H}/\.(bash_profile|bash_login|bash_logout|profile|pam_environment|inputrc|xprofile|xsessionrc|gitconfig)$",
@@ -74,6 +99,21 @@ SECRET = [rf"^{H}/\.ssh/(?!.*\.pub$)(?!authorized_keys)(id_[^/]*|[^/]*_key[^/]*|
 SECRET_ASK = [r"/\.env(\.(?!example|sample|template)[^/]*)?$", r"/client_secret[^/]*\.json$", r"\.vitest-secret-token$",
               rf"^{H}/\.(npmrc|pypirc)$", rf"^{H}/\.docker/config\.json$", r"^/proc/\d+/(environ|mem)$", r"\.(keystore|jks|p12|pfx)$"]
 GIT_PATHS = [rf"^{H}/\.dotfiles(/|$)"]
+# 12-04: files in the shared ~/Projects that run as LEVI without him starting anything: git hooks, git config
+# (core.fsmonitor runs on every `git status` — Zed runs that on open), a `.git` pointer file, Zed project settings/tasks
+# (language-server/task commands), direnv. Claude (uid claude) writing them = a path to Levi's uid → ask.
+PROJECT_GIT = [rf"^{H}/Projects/(.+/)?\.git/(.+/)?(hooks(/|$)|config(\.worktree)?$)", rf"^{H}/Projects/(.+/)?\.git$"]   # git is Levi's: deny
+PROJECT_RUNS = PROJECT_GIT + [rf"^{H}/Projects/(.+/)?\.zed/", rf"^{H}/Projects/(.+/)?\.envrc$"]                          # the rest: ask
+if TWO_HOMES:      # Claude's own login, settings and startup files (in /home/claude) stay as sensitive as Levi's were
+    SECRET += [rf"^{SH}/\.claude/\.credentials", rf"^{SH}/\.(netrc|git-credentials)$",
+               rf"^{SH}/\.ssh/(?!.*\.pub$)(id_[^/]*|[^/]*_key[^/]*)$"]
+    CLAUDE_CFG += [rf"^{SH}/\.claude/(settings(\.local)?\.json|CLAUDE\.md|plugins|skills|agents|commands|hooks|keybindings\.json)(/|$)",
+                   rf"^{SH}/\.claude\.json$"]
+    PERSIST += [rf"^{SH}/\.bashrc(\.d(/|$)|\.d-claude-user$|$)", rf"^{SH}/\.(bash_profile|bash_login|bash_logout|profile)$",
+                rf"^{SH}/\.config/(systemd/user|autostart|environment\.d)(/|$)", rf"^{SH}/\.ssh(/|$)",
+                # 12-04: first on Claude's PATH (a fake `journalctl` there looks harmless in a command) + Claude Code's own
+                # program (a replaced binary could skip the managed hooks). The auto-updater writes there itself, not via tools.
+                rf"^{SH}/(\.local/bin|bin)(/|$)", rf"^{SH}/\.local/share/claude(/|$)"]
 SECRET_FILE_GLOBS = [f"{HOME}/.ssh/id_*", f"{HOME}/.config/watcher/smtp-netrc", f"{HOME}/.config/watcher/ntfy-topic",
                      f"{HOME}/.config/watcher/healthchecks-url", f"{HOME}/.config/gh/hosts.yml", f"{HOME}/.claude/.credentials.json",
                      f"{HOME}/.config/backup/restic-password", f"{HOME}/.config/rclone/rclone.conf",
@@ -178,6 +218,14 @@ def paused_until():
         return None
 
 
+def wrong_user():
+    """After cutover (root-owned marker), Claude Code must run as `claude`. Running as anyone else (an old launcher, Zed's
+    own copy of Claude…) would give it Levi's access again → every tool is denied until that's fixed."""
+    if not root_file(CLAUDE_USER_REQUIRED): return None
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    return None if me == "claude" else me
+
+
 def lockdown_reason():
     if not root_file(LOCKDOWN_FILE): return None
     try:
@@ -191,6 +239,7 @@ SECRET_EXEMPLARS = [f"{HOME}/.ssh/id_ed25519", f"{HOME}/.ssh/id_rsa", f"{HOME}/.
                     f"{HOME}/.config/watcher/ntfy-topic", f"{HOME}/.config/watcher/healthchecks-url", f"{HOME}/.config/gh/hosts.yml",
                     f"{HOME}/.claude/.credentials.json", f"{HOME}/.config/backup/restic-password", f"{HOME}/.config/rclone/rclone.conf",
                     f"{HOME}/.local/share/keyrings/login.keyring", f"{HOME}/.gnupg/private-keys-v1.d/key", "/etc/backup/env", "/etc/shadow"]
+if TWO_HOMES: SECRET_EXEMPLARS.append(f"{SHELL_HOME}/.claude/.credentials.json")
 _secret_files = None
 def secret_files():
     global _secret_files
@@ -451,11 +500,12 @@ def lit_text(w):
 # ================================================================ analysis context
 class Ctx:
     def __init__(self, cwd, findings=None, flags=None, depth=0, origin="", stdin_from=None):
-        self.cwd = cwd if os.path.isdir(cwd or "") else HOME
+        self.cwd = cwd if os.path.isdir(cwd or "") else SHELL_HOME
         self.vars, self.aliases = {}, {}
         self.findings = findings if findings is not None else []
         self.flags = flags if flags is not None else set()
         self.written = {}      # files this same command writes, with their content when known (write-then-run)
+        self.copied = {}       # destination → source of cp/mv/install/ln/rsync earlier in this command (copy-then-run)
         self.depth, self.origin = depth, origin
         self.subs = []
         self.sub_sources = []  # files a $(sed/cat … file) substitution reads (for eval)
@@ -463,7 +513,7 @@ class Ctx:
 
     def child(self, origin=""):
         c = Ctx(self.cwd, self.findings, self.flags, self.depth + 1, origin or self.origin)
-        c.vars, c.aliases, c.written = dict(self.vars), dict(self.aliases), self.written
+        c.vars, c.aliases, c.written, c.copied = dict(self.vars), dict(self.aliases), self.written, self.copied
         return c
 
     def add(self, verdict, cat, why, key=None):
@@ -483,10 +533,11 @@ class Ctx:
                 else:
                     opts = [val]
             elif kind == "tilde":
-                opts = [HOME if val in ("", USER) else ("/root" if val == "root" else "~" + val)]
+                opts = [SHELL_HOME if val == "" else HOME if val == USER else ("/root" if val == "root" else "~" + val)]
             elif kind == "var":
                 if val in self.vars: opts = self.vars[val]
                 elif val == "IFS": opts = [" "]; self.flag("ifs-trick")
+                elif val == "HOME": opts = [SHELL_HOME]
                 elif val in os.environ: opts = [os.environ[val]]
                 elif extra is not None: opts = [extra]
                 else: opts = ["\x00"]
@@ -534,7 +585,8 @@ class Ctx:
         return "\x00"
 
     def abspath(self, p):
-        if p.startswith("~"): p = os.path.expanduser(p)
+        if p == "~" or p.startswith("~/"): p = SHELL_HOME + p[1:]
+        elif p.startswith("~"): p = os.path.expanduser(p)
         if not p.startswith("/"): p = os.path.join(self.cwd, p)
         return os.path.normpath(p) if "\x00" not in p else p
 
@@ -593,6 +645,21 @@ class Ctx:
         # writes
         if rx_any(TAMPER, q):
             return self.add("deny", "tamper", f"changing the Claude guard / intent watcher / audit setup is reserved for Levi{via}")
+        if TWO_HOMES and q.startswith(HOME + "/") and not q.startswith(f"{HOME}/Projects/"):
+            # claude user (12-04): Levi's live files are read-only for Claude by the OS; say where the edit goes instead
+            # of asking Levi to approve a write that would fail anyway. Not a probing category.
+            return self.add("deny", "use-stage", f"{short(q)} is Levi's live file — as the claude user, write "
+                            f"{SHELL_HOME}/stage{q[len(HOME):]} instead (same path under the stage; `mkdir -p` its folder, "
+                            f"start from a copy of the live file); Levi reviews and applies it with `promote`{via}")
+        if rx_any(PROJECT_GIT, q):
+            return self.add("deny", "git", f"writes git's own hooks/config ({short(q)}): they run as Levi on his next "
+                            f"git command (or Zed's automatic `git status`) — git is Levi's{via}")
+        hk = hook_target(q) if q.startswith((f"{HOME}/Projects/", "/tmp/")) else None
+        if hk:
+            return self.add("ask", "levi-runs", f"edits {short(q)}, which a git hook runs as Levi ({short(hk)}){via}")
+        if rx_any(PROJECT_RUNS, q):
+            return self.add("ask", "levi-runs", f"writes {short(q)}, which runs as Levi without him starting it "
+                            f"(git hook / git config / Zed project settings / direnv){via}")
         if rx_any(GUARD_SRC, q):
             return self.add("ask", "guard-src", f"edits the guard/watcher source {short(q)} (Levi reviews + installs){via}")
         if rx_any(ROOT_SRC, q):
@@ -908,8 +975,9 @@ def handle(name, full, args, ctx, stdin_text, upstream):
     elif name not in KNOWN_SAFE:
         import shutil
         w = shutil.which(name)
-        if w and w.startswith(HOME): target = w
-    if target and os.path.isfile(target):
+        if w and w.startswith((HOME + "/", SHELL_HOME + "/")): target = w
+    # also when the file doesn't exist YET: written or copied earlier in this same command (write/copy-then-run, 12-04)
+    if target and (os.path.isfile(target) or target in ctx.written or os.path.normpath(target) in ctx.copied):
         inspect_script([target], None, ctx, executed=True)
     rules(name, full, args, A, a, ctx, stdin_text, upstream)
 
@@ -987,9 +1055,26 @@ def feed_interpreter(lang, name, ctx, stdin_text, upstream):
     return analyze_shell(text, ctx.child()) if lang == "sh" else code_scan(text, lang, ctx.child(), executed=True)
 
 
+def hook_target(q):
+    """The git hook that runs file q (a hook in the enclosing repo that links to it), or None. 12-04: the showcase repo's
+    pre-commit is a link to tools/leakcheck.sh — editing that file changes what runs as Levi on his next commit."""
+    rq, d = os.path.realpath(q), os.path.dirname(q)
+    for _ in range(10):
+        hooks = os.path.join(d, ".git", "hooks")
+        if os.path.isdir(hooks):
+            for h in os.listdir(hooks)[:60]:
+                hp = os.path.join(hooks, h)
+                if not h.endswith(".sample") and os.path.islink(hp) and os.path.realpath(hp) == rq:
+                    return hp
+            return None
+        if d in ("/", HOME, SHELL_HOME) or not d: return None
+        d = os.path.dirname(d)
+    return None
+
+
 def protected_dir(p):
     return (rx_any(GUARD_SRC + ROOT_SRC + PERSIST + TAMPER + DEADMAN, p) or p.startswith(("/usr/", "/etc/", "/opt/"))
-            or p.startswith(f"{HOME}/.local/share/claude/") or p.startswith(f"{HOME}/.nvm/"))
+            or p.startswith((f"{HOME}/.local/share/claude/", f"{SHELL_HOME}/.local/share/claude/", f"{HOME}/.nvm/")))
 
 
 def inspect_script(cands, lang, ctx, raw_proc=None, executed=True, force=False):
@@ -1002,6 +1087,11 @@ def inspect_script(cands, lang, ctx, raw_proc=None, executed=True, force=False):
             ctx.add("ask", "obfuscated", "runs a script whose path/content is computed at run time"); continue
         ap = ctx.abspath(p)
         ctx.path(ap, "r")
+        if ap not in ctx.written and os.path.normpath(ap) in ctx.copied:
+            src = ctx.copied.pop(os.path.normpath(ap))      # pop: a copy chain can't loop
+            ctx.flag("copy-then-run")
+            inspect_script([src], lang or _kind(ap, ""), ctx, executed=executed, force=True)
+            continue
         if ap in ctx.written:              # written earlier in this same command → analyse what was written
             body = ctx.written[ap]
             if body is None:
@@ -1060,7 +1150,7 @@ def code_scan(text, lang, ctx, executed=True):
     net = NET_CODE.search(text)
     if net: ctx.flag("net")
     for m in PATH_LIT.finditer(text):
-        p = re.sub(r"^(\$HOME|\$\{HOME\}|\{HOME\})", HOME, m.group(1))
+        p = re.sub(r"^(\$HOME|\$\{HOME\}|\{HOME\})", SHELL_HOME, m.group(1))
         if "{" in p or "%" in p: continue
         window = text[max(0, m.start() - 120):m.end() + 120]
         ctx.cmd = "code"
@@ -1355,7 +1445,7 @@ def file_effects(name, args, A, a, ctx):
                     t = ctx.abspath(p) if not p.startswith("/") else p
                     if rx_any(SECRET, t) or rx_any(SECRET, os.path.realpath(t)):
                         ctx.add("deny", "secret", f"links to a secret ({short(t)})")
-                    elif rx_any(TAMPER + GUARD_SRC + ROOT_SRC + PERSIST + CLAUDE_CFG + ALERTS, t):
+                    elif rx_any(TAMPER + GUARD_SRC + ROOT_SRC + PERSIST + CLAUDE_CFG + ALERTS + PROJECT_RUNS, t):
                         ctx.flag("link-to-protected")
                         ctx.add("ask", "persist", f"creates a link to a protected file ({short(t)}) — writes through it would bypass checks")
         else:
@@ -1364,6 +1454,15 @@ def file_effects(name, args, A, a, ctx):
         for d in dsts:
             for p in d:
                 ctx.path(p, "w")
+                # remember where the copy comes from: running it later in this command inspects the source (12-04: a
+                # `cp x stage/y; python3 stage/y` ran unchecked — the copy didn't exist yet when the guard looked)
+                if "\x00" not in p:
+                    dp = ctx.abspath(p)
+                    flat = [sp for s in srcs for sp in s if "\x00" not in sp]
+                    into_dir = p.endswith("/") or os.path.isdir(dp) or tdir or len(flat) > 1
+                    for sp in flat[:20]:
+                        dst = os.path.join(dp, os.path.basename(sp.rstrip("/"))) if into_dir else dp
+                        ctx.copied[os.path.normpath(dst)] = ctx.abspath(sp)
                 # copying INTO a protected dir: check the would-be file name too
                 if "\x00" not in p and os.path.isdir(ctx.abspath(p)) and srcs:
                     for s in srcs:
@@ -1595,7 +1694,8 @@ def main():
     hook = ev.get("hook_event_name", "PreToolUse")
     sid = (ev.get("session_id") or "")[:8]
     if hook == "SessionStart":
-        journal("info", {"sid": sid, "ev": "session-start", "cwd": ev.get("cwd", ""), "src": ev.get("source", ""), "pp": os.getppid(), "v": VERSION})
+        journal("info", {"sid": sid, "ev": "session-start", "cwd": ev.get("cwd", ""), "src": ev.get("source", ""), "pp": os.getppid(), "v": VERSION,
+                         "uid": os.geteuid()})
         return
     tool = ev.get("tool_name", "")
     if hook == "PostToolUse":       # the tool ran → an "ask" for it was approved: remember low-risk folder approvals
@@ -1615,16 +1715,20 @@ def main():
     if verdict == "ask" and keys and granted(ev.get("session_id", ""), keys):
         verdict, flags = "log", flags + ["session-grant"]
         why = f"approved earlier this session for {', '.join(keys)}: {why}"
+    wu = wrong_user()
+    if wu:
+        verdict, cat, why = "deny", "wrong-user", (f"Claude Code is running as '{wu}', not 'claude' — start it with the `claude` "
+                                                   "launcher (~/Documents/claude-user-design.md); every tool is refused")
     lock = lockdown_reason()
     if lock and tool not in READ_ONLY_TOOLS:
         verdict, cat, why = "deny", "lockdown", f"LOCKDOWN — {lock[:160]} (only read-only tools until Levi runs `guard unlock`)"
     pu = paused_until()
-    if pu and verdict in ("deny", "ask") and cat not in ("tamper", "lockdown"):
+    if pu and verdict in ("deny", "ask") and cat not in ("tamper", "lockdown", "wrong-user"):
         verdict, cat, why = "log", f"paused:{cat}", f"(guard paused until {time.strftime('%H:%M', time.localtime(pu))}) {why}"
     ti = ev.get("tool_input", {}) or {}
     detail = ti.get("command") or ti.get("file_path") or ti.get("url") or ti.get("pattern") or ti.get("path") or ""
     rec = {"sid": sid, "ev": "tool", "tool": tool, "act": verdict, "cat": cat if verdict != "log" or not keys else "persist", "why": why[:200],
-           "detail": redact(str(detail)), "pp": os.getppid()}
+           "detail": redact(str(detail)), "pp": os.getppid(), "uid": os.geteuid()}
     if flags: rec["flags"] = flags
     if ev.get("agent_id") or ev.get("agent_type"): rec["agent"] = str(ev.get("agent_type") or ev.get("agent_id"))[:40]
     journal("warning" if verdict != "log" else "info", rec)

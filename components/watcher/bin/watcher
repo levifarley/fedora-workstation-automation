@@ -36,7 +36,14 @@ usage:
 """
 import glob, json, os, re, subprocess, sys, time
 
-HOME = os.path.expanduser("~")
+def _levi_home():
+    """Levi's home, also when run as the `claude` user (whose ~ is /home/claude): read it from the root-owned marker."""
+    import pwd
+    if pwd.getpwuid(os.getuid()).pw_name == "claude":
+        try: return open("/etc/claude-code/protected-home").read().strip() or "/home/levi"
+        except OSError: return "/home/levi"
+    return os.path.expanduser("~")
+HOME = _levi_home()
 TTY = sys.stdout.isatty()
 def c(code, s): return f"\033[{code}m{s}\033[0m" if TTY else s
 BOLD, DIM, RED, GRN, YEL, CYN, MAG = "1", "2", "31", "32", "33", "36", "35"
@@ -51,6 +58,54 @@ def sh(args, check=False):
 
 def sysctl(scope): return ["systemctl"] + (["--user"] if scope == "user" else [])
 def jctl(scope): return ["journalctl"] + (["--user"] if scope == "user" else [])
+
+# ---- run as the `claude` user: Levi's user manager is out of reach, so user units come from units-export's read-only
+# snapshot (~/.local/state/units/user.json) and their logs straight from the journal (claude is in systemd-journal).
+import pwd as _pwd
+AS_CLAUDE = _pwd.getpwuid(os.getuid()).pw_name == "claude"
+LEVI_UID = os.stat(HOME).st_uid
+UNITS_JSON = f"{HOME}/.local/state/units/user.json"
+UNITS_REQUEST = os.path.expanduser("~/.local/state/units-request")   # in Claude's home; Levi's units-export.path watches it
+_units = None
+
+
+def user_units():
+    """Levi's user-unit snapshot; asks units-export for a fresh one if it's over a minute old (waits up to 3 s)."""
+    global _units
+    if _units is None:
+        try: before = os.path.getmtime(UNITS_JSON)
+        except OSError: before = 0
+        if time.time() - before > 60:
+            try:
+                os.makedirs(os.path.dirname(UNITS_REQUEST), exist_ok=True)
+                with open(UNITS_REQUEST, "w") as f: f.write(f"{time.time()}\n")
+                for _ in range(30):
+                    time.sleep(0.1)
+                    try:
+                        if os.path.getmtime(UNITS_JSON) > before: break
+                    except OSError: pass
+            except OSError: pass
+        try: _units = json.load(open(UNITS_JSON))
+        except (OSError, ValueError): _units = {"generated": 0, "units": {}, "failed": []}
+    return _units
+
+
+def remote_user(scope): return AS_CLAUDE and scope == "user"
+
+
+def jsel(scope, unit, *matches):
+    """journalctl + filter for one unit's log (plus extra field matches)."""
+    if not remote_user(scope): return jctl(scope) + ["-u", unit, *matches]
+    return ["journalctl", f"_UID={LEVI_UID}", f"USER_UNIT={unit}", *matches,
+            "+", f"_UID={LEVI_UID}", f"_SYSTEMD_USER_UNIT={unit}", *matches]
+
+
+def levi_only(what):
+    """Changing commands stay Levi's: as claude, say so instead of failing halfway."""
+    if AS_CLAUDE:
+        print(c(YEL, f"⚠ {what} changes Levi's system — run it in your own terminal (not available to the claude user)"))
+        return True
+    return False
 
 
 def parse_dur(s):
@@ -86,7 +141,7 @@ def discover():
             desc = re.search(r"^Description\s*=\s*(.*)$", text, re.M)
             gate = re.search(r"watcher-gate (\S+)", text)
             if not desc:
-                d_ = sh(sysctl(scope) + ["show", unit, "-pDescription", "--value"]).strip()
+                d_ = show(scope, unit, "Description").get("Description", "").strip()
             jobs.append({
                 "name": keys["Name"], "scope": scope, "unit": unit, "file": f,
                 "desc": desc[1] if desc else d_,
@@ -103,6 +158,9 @@ def discover():
 
 
 def show(scope, unit, *props):
+    if remote_user(scope):
+        u = user_units()["units"].get(unit, {})
+        return {p: u[p] for p in props if p in u}
     out = sh(sysctl(scope) + ["show", unit] + [f"-p{p}" for p in props])
     return dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
 
@@ -117,7 +175,7 @@ def ts_from_show(v):
 
 def runs(job, n=10):
     """Recent runs from the journal: list of dicts {start, end, result} newest first."""
-    out = sh(jctl(job["scope"]) + ["-u", job["unit"], "JOB_TYPE=start", "-o", "json", "-n", str(n * 2), "-r", "--no-pager"])
+    out = sh(jsel(job["scope"], job["unit"], "JOB_TYPE=start") + ["-o", "json", "-n", str(n * 2), "-r", "--no-pager"])
     ev = []
     for l in out.splitlines():
         try: e = json.loads(l)
@@ -139,7 +197,7 @@ def last_success(job):
     if job.get("success_file"):   # job decides what counts as success (e.g. "SSD not plugged in" doesn't)
         try: return float(open(job["success_file"]).read().strip())
         except (OSError, ValueError): return None
-    out = sh(jctl(job["scope"]) + ["-u", job["unit"], "JOB_RESULT=done", "-o", "json", "-n", "20", "-r", "--no-pager"])
+    out = sh(jsel(job["scope"], job["unit"], "JOB_RESULT=done") + ["-o", "json", "-n", "20", "-r", "--no-pager"])
     for l in out.splitlines():
         try: t = int(json.loads(l)["__REALTIME_TIMESTAMP"]) / 1e6
         except (ValueError, KeyError): continue
@@ -159,7 +217,7 @@ def trigger(job):
             if m2: sched = f"weekly {m2[1]} {m2[2]}" if m2[1] else f"daily {m2[2]}"
             elif sched == "*-*-* *:00:00": sched = "hourly"
             elif sched == "timer":
-                mono = sh(sysctl(job["scope"]) + ["show", t, "-pTimersMonotonic"])
+                mono = show(job["scope"], t, "TimersMonotonic").get("TimersMonotonic", "")
                 mm = re.search(r"OnUnitActiveUSec=([^;]+?)\s*;", mono)
                 sched = f"every {mm[1].strip()}" if mm else "timer"
             nxt = ts_from_show(p.get("NextElapseUSecRealtime"))
@@ -314,7 +372,8 @@ def problems(jobs, quiet=False):
         if not j["onfailure"]:
             p.append(("info", j["name"], "no OnFailure=watcher-notify@%n.service (won't notify on failure)"))
     for scope in ("system", "user"):
-        out = sh(sysctl(scope) + ["--failed", "--plain", "--no-legend", "--no-pager"])
+        out = "\n".join(user_units()["failed"]) if remote_user(scope) else \
+            sh(sysctl(scope) + ["--failed", "--plain", "--no-legend", "--no-pager"])
         for l in out.splitlines():
             u = l.split()[0] if l.split() else ""
             if u and not any(j["unit"] == u and j["scope"] == scope for j in jobs):
@@ -359,15 +418,16 @@ def cmd_check(jobs):
 def cmd_logs(jobs, args):
     j = find(jobs, args[0])
     extra = args[1:] or ["-n", "200"]
-    os.execvp(jctl(j["scope"])[0], jctl(j["scope"]) + ["-u", j["unit"], "-o", "short-iso"] + extra
-              + ([] if TTY and "-f" not in extra else ["--no-pager"]))
+    args_ = jsel(j["scope"], j["unit"]) + ["-o", "short-iso"] + extra + ([] if TTY and "-f" not in extra else ["--no-pager"])
+    os.execvp(args_[0], args_)
 
 
 def cmd_run(jobs, args):
     j = find(jobs, args[0])
+    if levi_only(f"watcher run {j['name']}"): return 1
     print(c(CYN, f"▶ starting {j['unit']}") + c(DIM, " (Ctrl-C stops watching; the job keeps running)"))
     since = time.strftime("%Y-%m-%d %H:%M:%S")
-    follow = subprocess.Popen(jctl(j["scope"]) + ["-u", j["unit"], "-f", "-n0", "--since", since, "-o", "cat"])
+    follow = subprocess.Popen(jsel(j["scope"], j["unit"]) + ["-f", "-n0", "--since", since, "-o", "cat"])
     rc = subprocess.run(sysctl(j["scope"]) + ["start", j["unit"]]).returncode
     time.sleep(1); follow.terminate()
     print(c(GRN, "✔ finished") if rc == 0 else c(RED, f"✘ failed (exit {rc}) — watcher logs {j['name']}"))
@@ -376,6 +436,7 @@ def cmd_run(jobs, args):
 
 def cmd_toggle(jobs, args, on):
     j = find(jobs, args[0])
+    if levi_only(f"watcher {'enable' if on else 'disable'} {j['name']}"): return 1
     tu = trigger(j)[0]
     if not tu: sys.exit(f"{j['name']} has no timer/path of its own ({j.get('schedule') or 'manual'})")
     os.makedirs(PAUSE, exist_ok=True)
@@ -396,7 +457,11 @@ def cmd_info(jobs, args):
     if j["state"]: print(f"  state     {j['state']}")
     if j["maxage"]: print(f"  max age   {dur(j['maxage'])}")
     print(f"  notify    {'yes' if j['onfailure'] else 'no'}")
-    for l in sh(sysctl(j["scope"]) + ["cat", j["unit"]]).splitlines():
+    if remote_user(j["scope"]):
+        try: unit_text = open(j["file"]).read()
+        except OSError: unit_text = ""
+    else: unit_text = sh(sysctl(j["scope"]) + ["cat", j["unit"]])
+    for l in unit_text.splitlines():
         if l.startswith(("ExecStart=", "ExecStartPre=")): print(f"  runs      {l.split('=', 1)[1].strip()}")
     print(c(BOLD, "\n  recent runs"))
     for r in runs(j, 8):
@@ -422,6 +487,7 @@ def parse_until(args):
 
 
 def cmd_pause(jobs, args):
+    if levi_only("watcher pause"): return
     gates = sorted({j["gate"] for j in jobs if j.get("gate")})
     target = args[0] if args and args[0] in gates + ["all"] else "all"
     rest = args[1:] if args and args[0] in gates + ["all"] else args
@@ -442,6 +508,7 @@ def cmd_pause(jobs, args):
 
 
 def cmd_resume(jobs, args):
+    if levi_only("watcher resume"): return
     target = args[0] if args else "all"
     names = [os.path.basename(f) for f in glob.glob(f"{PAUSE}/*")] if target == "all" else [target]
     for n in names:
@@ -458,6 +525,7 @@ def cmd_resume(jobs, args):
 
 
 def cmd_fix(args):
+    if levi_only("watcher fix"): return 1
     fixer = "/usr/local/bin/watcher-fix"
     if not os.path.exists(fixer): sys.exit("watcher-fix isn't installed — run ~/.config/watcher/install.sh")
     rc = subprocess.run(["python3", "-I", fixer, "--verify" if "--dry-run" not in args else "--dry-run"]).returncode
@@ -574,7 +642,7 @@ def cmd_report(jobs, args):
     since = "-7d"
     jobrows = []
     for j in ordered(jobs):
-        out = sh(jctl(j["scope"]) + ["-u", j["unit"], "JOB_TYPE=start", "--since", since, "-o", "json", "--no-pager"])
+        out = sh(jsel(j["scope"], j["unit"], "JOB_TYPE=start") + ["--since", since, "-o", "json", "--no-pager"])
         evs = [json.loads(l) for l in out.splitlines() if l.strip()]
         res = [(int(e["__REALTIME_TIMESTAMP"]) / 1e6, e.get("JOB_RESULT")) for e in evs if e.get("JOB_RESULT")]
         skipped = sum(1 for t, r in res if r == "done" and was_skip(j, t))
@@ -986,7 +1054,7 @@ def app(jobs):
             T.keybar([("l", "logs"), ("r", "run now"), ("p", "resume" if pz else "pause"), ("e", "disable trigger" if (active and enabled) else "enable trigger"),
                       ("i", "unit + scripts"), ("q", "back")])
             def logs(a_):
-                T.page(sh(jctl(j["scope"]) + ["-u", j["unit"], "-o", "short-iso", "-n", "300", "--no-pager"]))
+                T.page(sh(jsel(j["scope"], j["unit"]) + ["-o", "short-iso", "-n", "300", "--no-pager"]))
                 pause()
             def runnow(a_):
                 if T.confirm(f"start {j['name']} now"):

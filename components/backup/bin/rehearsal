@@ -151,7 +151,7 @@ EOF
         --exclude='smtp-netrc' --exclude='ntfy-topic' --exclude='healthchecks-url' --exclude='alerts.conf' \
         --exclude='*rclone*' --exclude='restic-password' --exclude='*_ed25519*' --exclude='*.pem' --exclude='*.key' \
         --exclude='.config/deadman/phone' --exclude='__pycache__' --exclude='.local/bin/agy' --exclude='.local/bin/claude' \
-        .config/claude-guard .config/intent-watcher .config/watcher .config/backup .config/update .config/snapshots \
+        .config/claude-guard .config/intent-watcher .config/claude-user .config/watcher .config/backup .config/update .config/snapshots \
         .config/deadman .config/remote .config/disk-health .local/bin .local/lib/levi .bashrc.d 2>>"$log" || sfail "packing sources failed"
     scp -i "$KEY" -P $SPORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
         "$SDIR/src.tgz" levi@127.0.0.1:src.tgz 2>>"$log" || sfail "copy into VM failed"
@@ -180,6 +180,13 @@ chk "watcher (intent): install.sh" bash ~/.config/intent-watcher/install.sh
 chk "watcher (intent): service running" systemctl is-active --quiet intent-watcher
 chk "watcher (intent): installed selftest" python3 -I ~/.config/intent-watcher/selftest.py /usr/local/bin/intent
 chk "guard console: guard status" env TUI=0 /usr/local/bin/guard status
+# 3b. the separate claude user (~/Documents/claude-user-design.md): installs, the OS boundary holds, and the guard
+#     still protects Levi's files when it runs with the claude user's $HOME
+mkdir -p ~/Projects/smoke ~/.ssh && echo fake >~/.ssh/id_ed25519 && chmod 700 ~/.ssh && chmod 600 ~/.ssh/id_ed25519
+chk "claude user: install.sh" bash ~/.config/claude-user/install.sh
+chk "claude user: boundary as claude (secrets refused, Projects + stage writable)" sudo -n -u claude /usr/local/libexec/claude-session --check -q
+chk "claude user: guard (as claude) still blocks Levi's key" bash -c 'echo "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"smoke\",\"tool_name\":\"Bash\",\"cwd\":\"/home/claude\",\"tool_input\":{\"command\":\"cat /home/levi/.ssh/id_ed25519\"}}" | sudo -n -u claude env HOME=/home/claude /usr/local/bin/claude-guard | grep -q "\"deny\""'
+chk "claude user: watcher (intent) reinstall picks up the claude rules" bash -c 'bash ~/.config/intent-watcher/install.sh >/dev/null && sudo grep -q iw_claude_denied /etc/audit/rules.d/80-intent-watcher.rules'
 # 4. the job overseer installs and runs
 chk "watcher: install.sh" bash ~/.config/watcher/install.sh
 chk "watcher: status" env TUI=0 ~/.local/bin/watcher status

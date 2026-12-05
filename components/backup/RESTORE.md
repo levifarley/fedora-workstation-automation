@@ -69,7 +69,12 @@ What needs Levi during or after it:
    Docker is rootless; never add levi to the `docker` group (that's passwordless root).
 7. Hand-installed apps aren't in any repo: Postman (`/opt/Postman`, from https://dl.pstmn.io/download/latest/linux_64,
    chown to levi), elementary-screenshot.
-8. `backup` then `backup verify`, then `watcher test --full`.
+8. **Claude Code as the `claude` user** (since 12-2026; `~/Documents/claude-user-design.md`). The `installers` phase
+   already recreated the user, ACLs and launcher and put Claude's memory back into `/home/claude`. Finish it (the
+   restore notes say so when it applies): `sudo -u claude -i bash -c 'curl -fsSL https://claude.ai/install.sh | bash'`,
+   then `~/.config/claude-user/install.sh --cutover`, log out/in, `claude` → `/login` (subscription), then
+   `claude-access check`. Zed's Agent Panel: point it at `~/.local/bin/claude`.
+9. `backup` then `backup verify`, then `watcher test --full`.
 
 ### If the identity didn't come back
 (backup older than 2026-11-27, or `identity` answered no)

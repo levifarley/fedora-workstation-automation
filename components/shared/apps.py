@@ -14,7 +14,14 @@ sys.dont_write_bytecode = True          # no __pycache__ in a watched folder
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import tui as T
 
-HOME = os.path.expanduser("~")
+def _levi_home():
+    """Levi's home, also when run as the `claude` user (whose ~ is /home/claude): read it from the root-owned marker."""
+    import pwd
+    if pwd.getpwuid(os.getuid()).pw_name == "claude":
+        try: return open("/etc/claude-code/protected-home").read().strip() or "/home/levi"
+        except OSError: return "/home/levi"
+    return os.path.expanduser("~")
+HOME = _levi_home()
 PLAIN = dict(os.environ, TUI="0")          # status views run in plain mode (so a tool never re-opens its own app)
 
 

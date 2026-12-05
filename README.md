@@ -19,9 +19,10 @@ which swaps personal details for placeholders and refuses to finish if anything 
 
 | | Component | What it does |
 |---|---|---|
-| 👁 | [`watcher`](components/watcher) | Oversees every scheduled job, runs a 51-test end-to-end suite, auto-fixes safe problems, sends alerts, weekly report |
+| 👁 | [`watcher`](components/watcher) | Oversees every scheduled job, runs a 57-test end-to-end suite, auto-fixes safe problems, sends alerts, weekly report |
 | 🛡 | [`claude-guard`](components/claude-guard) | Root-owned hook that sees every AI agent action **before** it runs, parses it like a shell and resolves every file it touches: blocks, asks or logs. [Deep dive ↓](#the-claude-guard-in-depth) |
 | 🧭 | [`intent-watcher`](components/intent-watcher) | Root service + kernel audit: what *actually* happened, done by the AI, by me, or by something else. Alerts only on malicious activity or root that isn't me; can lock the AI to read-only. [↓](#the-intent-watcher-trust-but-verify) |
+| 👤 | [`claude-user`](components/claude-user) | The AI agent runs as its own Unix user: my secrets are unreadable to it **by the OS**, it writes to a staging area, and I apply its changes with a reviewed `promote`. [↓](#its-own-unix-user-the-os-holds-the-line) |
 | ☠ | [`deadman`](components/deadman) | Remote locate / lock / scrub / wipe, phone-signed orders only; silent alert when the laptop goes online away from home |
 | ☁ | [`backup`](components/backup) | restic → Google Drive, encrypted, nightly; 15-phase `system-restore`, rehearsed in a VM and used for real |
 | ⬆ | [`update`](components/update) | dnf + Flatpak, only after a successful backup; NVIDIA kernel module verified before any reboot |
@@ -301,6 +302,45 @@ same file still means lockdown. It also showed the real limit of a same-user set
 the app reading those files. That's the case for the next step, a dedicated `claude` Unix user, where the OS makes them
 unreadable.
 
+### Its own Unix user: the OS holds the line
+
+The guard reads intentions; it can't make a file unreadable. So the agent now runs as a separate `claude` user, and
+the boundary that matters is plain Unix permissions:
+
+- **My home is traverse-only to it.** Folders it needs (the tools' sources, their state, two docs) are opened one by
+  one from an allow-list with group ACLs; everything else, including SSH keys, browser profiles, the keyring and my
+  own Claude login, is **Permission denied** by the kernel. A world-readable file in a folder it passes through isn't
+  enough to read it: every unlisted neighbour gets an explicit "no access" ACL entry, because without one the
+  "other" bits would apply. That hole was found in the VM rehearsal, not on the laptop.
+- **It can't change what it can read.** It writes my live files only through a staging area that mirrors their
+  paths; `promote` (mine, run in my terminal) shows each diff and copies only what I confirm. Projects are shared
+  read-write; everything else that runs later, or runs as root, goes through me.
+- **Exact attribution.** The kernel stamps the agent's uid on every audit record, so the intent watcher no longer
+  guesses from the process tree. A refused secret read is still treated as an attempt, not as nothing.
+- **One launcher.** `claude` in my shell is a shim: `sudo` may start exactly one root-owned launcher as `claude`,
+  nothing else. No sudo, no root-equivalent groups, no cron/at jobs, no linger for the agent.
+
+Splitting users moved the risks rather than removing them, so I reviewed what crosses the boundary *back* to me:
+
+- **Shared project files that run as me without my starting them:** git hooks, a git config setting such as
+  `core.fsmonitor` (which runs on every `git status`, and the editor runs that when it opens a repo), editor
+  project settings that start programs, and files a hook links to. The guard denies or asks for these, and a
+  nightly test fails on any hook or command-running git setting I haven't approved.
+- **The agent's own program.** Claude Code updates itself in the agent's home. A replaced binary could ignore the
+  managed hooks, so the guard asks before the agent writes there, and a nightly test compares every installed
+  version with the SHA-256 in Anthropic's release manifest. I chose that over a root-owned install, which would have
+  meant maintaining updates myself.
+- **Copy-then-run.** Reviewing the session's own audit log showed that one command which copied a script and ran it
+  had skipped inspection: the copy didn't exist yet when the guard looked. The guard now follows a copy back to its
+  source.
+
+Monitoring kept working across the split: the agent can't reach my systemd user manager, so a small user service
+of mine publishes a read-only snapshot of my units' status, a fixed list of properties and no input. The agent can
+ask for a refresh, but can't make it run anything else.
+
+All of it was built and rehearsed in a throwaway VM first (full restore, real session, real denials, a simulated
+wipe), then cut over on the laptop.
+
 ### Limits, stated plainly
 
 The guard is a **policy layer that reads intentions**, not a sandbox, and the watcher **detects and reacts**, it
@@ -310,8 +350,10 @@ and make a determined bypass loud. They do **not** contain an adversary that ful
 - **Indirection is narrowed, not gone:** compiled binaries, scripts older than the freshness window, or code that
   builds paths at run time can still hide what they do from the guard. That's why the kernel-audit side exists:
   a secret read or protected write that the guard never saw is exactly what it alerts on.
-- **Same Unix user:** the agent runs as me. Secrets I can read, a cleverly hidden command can read too. The
-  guard raises the bar; file ownership is what actually holds.
+- **Shared folders are shared:** the agent runs as its own user (see above), so my secrets are out of its reach by
+  permission. Project folders are still read-write for both of us, and code I run from them is code it could have
+  written. The guard and the nightly hook check cover what runs *implicitly*; what I run on purpose is still on me to
+  review.
 - **Root-equivalent groups (found and fixed):** while writing this README I asked "what can my user do
   without a password?" and found it in the `docker` group. Access to the Docker socket is effectively passwordless
   root (`docker run -v /:/host …`), which would have got around every root-owned protection above. Fix: I moved all
@@ -320,11 +362,8 @@ and make a determined bypass loud. They do **not** contain an adversary that ful
   test (`no-root-equivalent-access`) now fails if my user is ever back in `docker`/`disk`/`libvirt`/… or root
   Docker is running. Side benefit: rootful Docker publishes ports by inserting its own firewall rules, bypassing
   firewalld; rootless ports go through the host firewall like any other program's.
-- **Next step (designed, not built):** run the agent as its own `claude` Unix user. My secrets become unreadable by
-  the OS, the kernel stamps the agent's uid on every audit record (exact attribution instead of process-tree
-  heuristics), and shared folders are opened to it explicitly with group ACLs. It will be built and rehearsed in the VM
-  before it touches the laptop. Per coding project, Claude Code's sandbox mode adds more (bubblewrap: filesystem and
-  network allow-lists enforced by the kernel). Then the guard becomes a second line of defence instead of the main one.
+- **Next step:** Claude Code's sandbox mode per coding project (bubblewrap: filesystem and network allow-lists
+  enforced by the kernel), on top of the separate user. The guard is now the second line of defence, not the main one.
 
 ### Interview cheat-sheet
 
@@ -335,12 +374,17 @@ and make a determined bypass loud. They do **not** contain an adversary that ful
   whole design: the agent runs as an unprivileged user; the guard, its config and the log belong to root.
 - **"What if the guard breaks?"** It fails closed, so the agent loses access instead of gaining it. A self-test
   gates installation, and nightly tests check it's still in place.
-- **"How do you know it works?"** 151 table-driven guard decisions and 29 watcher scenarios (each bypass found in
+- **"How do you know it works?"** 171 table-driven guard decisions (plus 47 for the agent's separate user) and 29 watcher scenarios (each bypass found in
   review is a test case), a replay of ~2,700 real past agent actions through old and new versions, nightly
   integrity checks, and the audit log shows real denials in daily use.
-- **"How would you get around it?"** Indirection through files, anything the same Unix user can already read,
-  or a root-equivalent group. I found and closed one of those (`docker` → rootless Docker, now tested nightly). That's why the roadmap item is a kernel-enforced sandbox, and why
-  the secrets that really matter (the remote-wipe signing key) aren't on this machine at all.
+- **"How would you get around it?"** Indirection through files, a root-equivalent group, or anything the agent's
+  user can already read. I closed the big ones: `docker` → rootless Docker, then the agent onto its own Unix user so
+  my secrets aren't readable by it at all. What's left is the shared project folders, so hooks and editor settings
+  in them are guarded and checked nightly. And the secrets that really matter (the remote-wipe signing key) aren't on
+  this machine at all.
+- **"If you had a separate user, why keep the guard?"** Different jobs. Permissions decide what *can* happen; the
+  guard decides what *should*, sees intent before anything runs, asks me about risky-but-allowed actions, and keeps
+  the audit trail. Permissions are the wall; the guard and the watcher are the alarm system.
 - **"What did you learn?"** Alert fatigue is a security bug (alerts are now only for "malicious" or "root that
   isn't me", decided with attribution, not by which rule fired), every control needs a test, and the useful
   question is "what can this identity do?", not "what does this rule block?". That question is how I found the
@@ -453,7 +497,8 @@ last hour. One-key screens (case-insensitive, hotkeys in lavender) lead to:
 
 The same views open on their own (`backup ui`, bare `snapshots`, …). They're a layer over the existing commands,
 built on one small shared module (`tui.py`): every subcommand keeps its plain output for scripts, timers and tests,
-and anything that starts a job or touches the system asks first. On the phone, SSH login prints `watcher brief`, the
+and anything that starts a job or touches the system asks first. Run by the agent, `watcher` reads my user units
+from a read-only snapshot, and anything that would change them tells it to ask me. On the phone, SSH login prints `watcher brief`, the
 same dashboard sized to a ~45-column screen, and leaves me at the shell.
 
 All alerts leave through one root-owned sender, `watcher-alert`. It emails over Gmail SMTP from a **separate,

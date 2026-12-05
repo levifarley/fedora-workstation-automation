@@ -13,9 +13,24 @@ Weekly full run: user timer systest.timer (watched job "tests"). Add tests: @tes
 """
 import calendar, glob, hashlib, json, os, random, re, shutil, subprocess, sys, tempfile, time
 
-HOME = os.path.expanduser("~")
+def _levi_home():
+    """Levi's home, also when run as the `claude` user (whose ~ is /home/claude): read it from the root-owned marker."""
+    import pwd
+    if pwd.getpwuid(os.getuid()).pw_name == "claude":
+        try: return open("/etc/claude-code/protected-home").read().strip() or "/home/levi"
+        except OSError: return "/home/levi"
+    return os.path.expanduser("~")
+HOME = _levi_home()
+import pwd as _pwd
+AS_CLAUDE = _pwd.getpwuid(os.getuid()).pw_name == "claude"   # run from Claude: Levi's user manager + git repo are out of reach
+UNITS_JSON = f"{HOME}/.local/state/units/user.json"   # units-export: read-only snapshot of Levi's user units for Claude
+UNITS_PROPS = {"Id", "Description", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState", "TriggeredBy",
+               "Triggers", "ActiveEnterTimestamp", "InactiveEnterTimestamp", "ExecMainStartTimestamp",
+               "ExecMainExitTimestamp", "ExecMainStatus", "NRestarts", "NextElapseUSecRealtime", "LastTriggerUSec",
+               "TimersCalendar", "TimersMonotonic", "Paths"}
 USER_NAME = os.path.basename(HOME)
-STATE = f"{HOME}/.local/state/tests"
+# Claude's runs keep their results in its own home, so they never replace the official result Levi's timer records
+STATE = f"{HOME}/.local/state/tests" if os.access(f"{HOME}/.local/state", os.W_OK) else os.path.expanduser("~/.local/state/tests")
 TTY = sys.stdout.isatty()
 def c(code, s): return f"\033[{code}m{s}\033[0m" if TTY else s
 
@@ -58,13 +73,25 @@ def verify_result(part, name, max_age_h, refresh=False):
 
 def have(cmd): return shutil.which(cmd) is not None
 
+def user_units():
+    """As claude: Levi's user units from the snapshot (Skip if there is none)."""
+    try: return json.load(open(UNITS_JSON))
+    except (OSError, ValueError): raise Skip("no user-unit snapshot yet (units-export.timer not enabled?)")
+
+def user_active(unit):
+    if AS_CLAUDE: return user_units()["units"].get(unit, {}).get("ActiveState") == "active"
+    return run(["systemctl", "--user", "is-active", unit]).stdout.strip() == "active"
+
 # ------------------------------------------------------------------ system
 @test("system")
 def no_failed_units():
     bad = []
-    for scope in ([], ["--user"]):
+    for scope in ([], [] if AS_CLAUDE else ["--user"]):   # as claude, --user would be Claude's own manager
         out = run(["systemctl", *scope, "--failed", "--plain", "--no-legend"]).stdout
         bad += [l.split()[0] for l in out.splitlines() if l.split()]
+    if AS_CLAUDE:
+        try: bad += [f"{u} (user)" for u in user_units()["failed"]]
+        except Skip: return ok(not bad, f"failed units: {', '.join(bad)}", "none (system units only — no user-unit snapshot)")
     return ok(not bad, f"failed units: {', '.join(bad)}", "none")
 
 @test("system")
@@ -128,6 +155,26 @@ def gpu_responds():
     return ok(r.returncode == 0, f"nvidia-smi failed: {r.stderr.strip()[:120]}", r.stdout.strip())
 
 # ------------------------------------------------------------------ automation
+@test("automation")
+def user_unit_snapshot():
+    """units-export (2026-12-04): Claude's read-only view of Levi's user units is fresh, covers every unit in
+    ~/.config/systemd/user, and carries only the allowlisted status properties (never Environment/Exec* lines)."""
+    if not os.path.exists(f"{HOME}/.config/systemd/user/units-export.service"): raise Skip("units-export not installed")
+    try: d = json.load(open(UNITS_JSON))
+    except (OSError, ValueError): raise AssertionError("no snapshot — systemctl --user enable --now units-export.timer units-export.path")
+    age = time.time() - d.get("generated", 0)
+    extra = sorted({k for u in d["units"].values() for k in u} - UNITS_PROPS)
+    if extra: raise AssertionError(f"snapshot carries non-allowlisted properties: {', '.join(extra)}")
+    own = {os.path.basename(f) for f in glob.glob(f"{HOME}/.config/systemd/user/*.*")
+           if f.rsplit(".", 1)[-1] in ("service", "timer", "path", "socket") and "@" not in os.path.basename(f)}
+    miss = sorted(own - set(d["units"]))
+    if miss and age < 1200: raise AssertionError(f"snapshot misses: {', '.join(miss)}")
+    for u in ("units-export.timer", "units-export.path"):
+        if not AS_CLAUDE and run(["systemctl", "--user", "is-active", u]).stdout.strip() != "active":
+            raise AssertionError(f"{u} not active — systemctl --user enable --now {u}")
+    return ok(age <= 3600, f"snapshot is {age / 60:.0f} min old (units-export.timer runs every 15 min)",
+              f"{len(d['units'])} units, {len(d['failed'])} failed, {age / 60:.0f} min old")
+
 @test("automation")
 def watcher_healthy():
     r = run([f"{HOME}/.local/bin/watcher", "check"], timeout=60)
@@ -224,7 +271,7 @@ def dnf_transactions_snapshotted():
 @test("snapshots", full=True)
 def home_snapshot_roundtrip():
     snapper_home()
-    d = f"{HOME}/.local/state/tests"; os.makedirs(d, exist_ok=True)
+    d = STATE; os.makedirs(d, exist_ok=True)
     f = f"{d}/roundtrip.txt"; token = f"tests {time.time()}"
     open(f, "w").write(token)
     n = run(["snapper", "-c", "home", "create", "-c", "number", "-p", "-d", "tests round-trip"]).stdout.strip()
@@ -278,11 +325,121 @@ def firewall_state():
     conf = "\n".join(l for l in conf.splitlines() if not l.strip().startswith("interfaces:"))
     return f"default zone: {zone}\n{conf}"
 
+# ---- files in ~/Projects that run as Levi without him starting them (12-04 review: Claude writes Projects as the
+# claude user; a git hook / git config command / Zed project setting would run as LEVI). Read as files — never git.
+AUTO_RUN_KEYS = re.compile(r"^\s*(fsmonitor|hookspath|sshcommand|pager|editor|askpass|helper|textconv|clean|smudge|process|"
+                           r"program|uploadpack|receivepack|gitproxy|alternateRefsCommand)\s*=", re.I | re.M)
+
+def project_auto_run():
+    """{description: sha256} of every git hook (non-.sample), command-running git setting and odd `.git` pointer file
+    in ~/Projects repos (incl. submodules/worktrees)."""
+    import hashlib
+    found, root = {}, f"{HOME}/Projects"
+    rel = lambda p: p[len(HOME) + 1:]
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    skip = {"node_modules", ".gradle", "build", ".venv", "venv", "target", "dist", ".cache"}
+    def scan_config(p):
+        try: txt = open(p).read()
+        except OSError: return
+        for line in txt.splitlines():
+            if AUTO_RUN_KEYS.match(line) or re.match(r"^\s*[\w.-]+\s*=\s*!", line):   # incl. shell aliases `x = !cmd`
+                found[f"{rel(p)}: {line.strip()[:100]}"] = sha(line.strip().encode())
+    for dirpath, dirs, files in os.walk(root):
+        if ".git" in files:                              # pointer file: normal for worktrees/submodules, else suspicious
+            try: body = open(os.path.join(dirpath, ".git")).read(300).strip()
+            except OSError: body = ""
+            if not re.match(r"^gitdir: (\.\./)*\.git/(worktrees|modules)/", body) and "/.git/worktrees/" not in body:
+                found[f"{rel(dirpath)}/.git → {body[:80]}"] = sha(body.encode())
+        if ".git" in dirs:
+            g = os.path.join(dirpath, ".git")
+            for h in glob.glob(f"{g}/hooks/*") + glob.glob(f"{g}/modules/**/hooks/*", recursive=True):
+                if h.endswith(".sample") or not os.path.isfile(h): continue
+                try: found[rel(h)] = sha(open(h, "rb").read())
+                except OSError: found[rel(h)] = "unreadable"
+            for c in [f"{g}/config", f"{g}/config.worktree"] + glob.glob(f"{g}/worktrees/*/config.worktree") +                     glob.glob(f"{g}/modules/**/config", recursive=True):
+                scan_config(c)
+        depth = dirpath[len(root):].count("/")
+        dirs[:] = [d for d in dirs if d != ".git" and d not in skip and depth < 4]
+    return found
+
 def record_baseline():
     os.makedirs(BASE, exist_ok=True)
     open(f"{BASE}/ports.txt", "w").write("\n".join(sorted(listening())) + "\n")
     open(f"{BASE}/firewall.txt", "w").write(firewall_state())
-    print(f"recorded baseline in {BASE}: {len(listening())} listening ports + firewall config")
+    pa = project_auto_run()
+    open(f"{BASE}/project-auto-run.txt", "w").write("".join(f"{h}  {d}\n" for d, h in sorted(pa.items())))
+    print(f"recorded baseline in {BASE}: {len(listening())} listening ports + firewall config + {len(pa)} approved project hooks/git commands")
+
+@test("security")
+def projects_no_hidden_auto_run():
+    """No git hook / command-running git setting in ~/Projects that Levi hasn't approved (`watcher test baseline`).
+    Claude (the claude user) shares Projects; these run as Levi on his next git command or when Zed opens the repo."""
+    f = f"{BASE}/project-auto-run.txt"
+    ok_ = set()
+    if os.path.exists(f): ok_ = {l.split("  ", 1)[0] for l in open(f) if l.strip()}
+    new = sorted(d for d, h in project_auto_run().items() if h not in ok_)
+    zed = sorted(os.path.dirname(p)[len(HOME) + 1:] for p in glob.glob(f"{HOME}/Projects/*/.zed") + glob.glob(f"{HOME}/Projects/*/*/.zed"))
+    return ok(not new, "unapproved hook / git command (review it, then `watcher test baseline`): " + "; ".join(new[:4]),
+              "no unapproved git hooks or git commands" + (f" · Zed project settings in: {', '.join(zed[:4])}" if zed else ""))
+
+@test("security")
+def claude_user_contained():
+    """Everything the claude user runs comes from a Claude Code session (launcher → Claude Code): no leftover background
+    processes, no user units of its own, no linger. A process that outlives its session runs without the guard."""
+    try: cu = __import__("pwd").getpwnam("claude").pw_uid
+    except KeyError: raise Skip("no claude user")
+    procs = {}
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            st = open(f"{d}/status").read()
+            uid = int(re.search(r"^Uid:\s+(\d+)", st, re.M).group(1)); pp = int(re.search(r"^PPid:\s+(\d+)", st, re.M).group(1))
+            procs[int(d[6:])] = (uid, pp, open(f"{d}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip())
+        except (OSError, AttributeError, ValueError): continue
+    def from_session(p):
+        seen = 0
+        while p in procs and seen < 64:
+            if "/usr/local/libexec/claude-session" in procs[p][2]: return True
+            p = procs[p][1]; seen += 1
+        return False
+    manager = re.compile(r"^(/usr/lib/systemd/systemd --user|\(sd-pam\)|/usr/bin/dbus-broker-launch|dbus-broker )")
+    strays = [f"{pid} {cmd[:60]}" for pid, (uid, pp, cmd) in procs.items()
+              if uid == cu and cmd and not manager.match(cmd) and not from_session(pid)]
+    units = [os.path.basename(u) for u in glob.glob("/home/claude/.config/systemd/user/*") if not u.endswith(".wants")]
+    units += [os.path.basename(u) for u in glob.glob("/home/claude/.config/systemd/user/*.wants/*")]
+    linger = "Linger=yes" in run(["loginctl", "show-user", "claude", "-p", "Linger"]).stdout
+    probs = ([f"{len(strays)} claude process(es) outside any Claude Code session: {'; '.join(strays[:3])}"] if strays else []) + \
+            ([f"claude has its own user units: {', '.join(units[:4])}"] if units else []) + (["claude has linger on"] if linger else [])
+    return ok(not probs, " · ".join(probs) + " (kill/remove them, then find out which session started them: guard claude)",
+              f"{sum(1 for u, _, _ in procs.values() if u == cu)} claude processes, all from Claude Code sessions; no units, no linger")
+
+@test("security")
+def claude_code_genuine():
+    """The Claude Code program the claude user runs is byte-identical to Anthropic's release (sha256 from the official
+    release manifest, the same one the installer checks). Claude Code updates itself in /home/claude (not root-owned, by
+    choice 12-04), so this catches a binary replaced by anything other than a real release — e.g. one that skips the
+    managed guard hooks. Every kept version is checked, plus where the launcher's `claude` link points."""
+    import hashlib, json as _json, urllib.request
+    vdir, link = "/home/claude/.local/share/claude/versions", "/home/claude/.local/bin/claude"
+    if not os.path.isdir(vdir): raise Skip("Claude Code not installed for the claude user")
+    target = os.path.realpath(link)
+    probs, good = [], []
+    if os.path.dirname(target) != vdir: probs.append(f"~claude/.local/bin/claude points outside the versions folder: {target}")
+    for v in sorted(os.listdir(vdir)):
+        p = os.path.join(vdir, v)
+        if not os.path.isfile(p) or not re.fullmatch(r"\d+\.\d+\.\d+", v): continue
+        try:
+            with urllib.request.urlopen(f"https://downloads.claude.ai/claude-code-releases/{v}/manifest.json", timeout=20) as r:
+                want = _json.load(r)["platforms"]["linux-x64"]["checksum"]
+        except Exception as e:
+            if p == target: raise Skip(f"can't fetch the release manifest for {v} ({type(e).__name__})")
+            continue
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for b in iter(lambda: fh.read(1 << 20), b""): h.update(b)
+        (good if h.hexdigest() == want else probs).append(v if h.hexdigest() == want else f"{v} doesn't match Anthropic's release checksum")
+    if target not in [os.path.join(vdir, v) for v in good] and not probs: probs.append(f"the running version {os.path.basename(target)} wasn't verified")
+    return ok(not probs, "; ".join(probs) + " — reinstall Claude Code as claude and find out what changed it (guard claude)",
+              f"{', '.join(good)} genuine (running {os.path.basename(target)})")
 
 @test("security")
 def no_new_listening_ports():
@@ -365,7 +522,8 @@ def no_root_equivalent_access():
     if rootful: raise AssertionError(f"rootful Docker is running ({', '.join(rootful)}) — use rootless: sudo systemctl disable --now docker.service docker.socket")
     if os.path.exists("/var/run/docker.sock") and os.access("/var/run/docker.sock", os.W_OK):
         raise AssertionError("/var/run/docker.sock (root Docker) is writable by this user")
-    rl = run(["systemctl", "--user", "is-active", "docker"]).stdout.strip() == "active"
+    try: rl = user_active("docker.service")
+    except Skip: rl = False
     return "no root-equivalent groups, root Docker off" + (", rootless Docker running" if rl else "")
 
 @test("security")
@@ -411,6 +569,7 @@ def secrets_private():
 @test("security")
 def dotfiles_no_secrets():
     gd = f"{HOME}/.dotfiles"
+    if AS_CLAUDE: raise Skip("run as claude: ~/.dotfiles is Levi's only (checked in his nightly run)")
     if not os.path.isdir(gd): raise Skip("dots repo not set up")
     files = run(["git", f"--git-dir={gd}", f"--work-tree={HOME}", "ls-files"], cwd=HOME).stdout.splitlines()
     bad = [f for f in files if re.search(r"restic-password|ntfy-topic|healthchecks-url|smtp-netrc|rclone\.conf|\.ssh/", f)]
@@ -444,7 +603,8 @@ def claude_activity_is_audited():
     if not os.path.exists("/etc/claude-code/managed-settings.json"): raise Skip("guard not installed")
     # only sessions newer than the guard install count (restored transcripts keep their old timestamps)
     since = max(time.time() - 86400, os.path.getmtime("/etc/claude-code/managed-settings.json"))
-    recent = [f for f in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl") if os.path.getmtime(f) > since]
+    recent = [f for f in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl") + glob.glob("/home/claude/.claude/projects/*/*.jsonl")
+              if os.path.getmtime(f) > since]       # /home/claude: sessions of the claude user (readable via levi-claude)
     if not recent: raise Skip("no Claude sessions in the last 24h")
     n = len(run(["journalctl", "-t", "claude-audit", "--since", "-24h", "-o", "cat", "--no-pager"]).stdout.splitlines())
     return ok(n > 0, "Claude Code was used in the last 24h but nothing reached the audit log — hooks may be disabled",
@@ -461,6 +621,29 @@ def claude_guard_v2_settings():
     if not j.get("hooks", {}).get("PostToolUse"): probs.append("no PostToolUse hook (session approvals won't work)")
     return ok(not probs, "; ".join(probs) + " — install ~/.config/claude-guard (see ~/.local/state/guard-v2 if pending)",
               "bypass mode off, approvals hook on")
+
+@test("security")
+def claude_user_boundary():
+    """The separate `claude` Unix user (~/Documents/claude-user-design.md): its selftest passes, the root-owned launcher +
+    checker match their sources, and — as claude — the OS lets it reach exactly the allowlist (secrets unreadable,
+    Projects + stage writable, no root-equivalent groups). After cutover, `claude` must really launch as claude."""
+    src = f"{HOME}/.config/claude-user"
+    if not os.path.exists("/usr/local/libexec/claude-session"): raise Skip("claude user not installed (~/.config/claude-user/install.sh)")
+    probs = []
+    r = run(["python3", "-I", f"{src}/selftest.py"], timeout=60)
+    if r.returncode: probs.append(r.stdout.strip()[-200:])
+    for f in ("claude-session", "claude-access"):
+        p = f"/usr/local/libexec/{f}"; st = os.stat(p)
+        if st.st_uid != 0 or st.st_mode & 0o022: probs.append(f"{p} not root-owned/read-only")
+        elif open(p, "rb").read() != open(f"{src}/{f}", "rb").read(): probs.append(f"{p} differs from {src}/{f} (review + reinstall)")
+    r = run((["/usr/local/libexec/claude-session"] if AS_CLAUDE else ["sudo", "-n", "-u", "claude", "/usr/local/libexec/claude-session"])
+            + ["--check", "-q"], timeout=60)
+    last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip()[-200:]
+    if r.returncode: probs.append(last)
+    if os.path.exists("/etc/claude-code/claude-user-required") and \
+            os.path.realpath(f"{HOME}/.local/bin/claude").startswith(f"{HOME}/.local/share/claude/"):
+        probs.append("cutover marker set but ~/.local/bin/claude still starts Claude as levi (install.sh --cutover)")
+    return ok(not probs, "; ".join(probs), last)
 
 @test("automation")
 def installer_smoke_test_recent():
@@ -574,6 +757,7 @@ def runpy_watcher():
 
 @test("configs")
 def zed_settings_valid():
+    if AS_CLAUDE: raise Skip("run as claude: ~/.config/zed is Levi's only (checked in his nightly run)")
     p = f"{HOME}/.config/zed/settings.json"
     txt = re.sub(r"^\s*//.*$", "", open(p).read(), flags=re.M)
     txt = re.sub(r",(\s*[}\]])", r"\1", txt)
@@ -583,6 +767,7 @@ def zed_settings_valid():
 
 @test("configs")
 def ssh_key_private():
+    if AS_CLAUDE: raise Skip("run as claude: ~/.ssh is unreadable by design (checked in Levi's nightly run)")
     keys = [k for k in glob.glob(f"{HOME}/.ssh/id_*") if not k.endswith(".pub")]
     if not keys: raise Skip("no ssh keys")
     bad = [k for k in keys if os.stat(k).st_mode & 0o077]
@@ -612,7 +797,7 @@ def rip_and_burn_tools_present():
 
 @test("dvd")
 def movielist_watcher_active():
-    return ok(run(["systemctl", "--user", "is-active", "movielist.path"]).stdout.strip() == "active", "movielist.path not active", "active")
+    return ok(user_active("movielist.path"), "movielist.path not active", "active")
 
 # ------------------------------------------------------------------ updates (full)
 @test("updates", full=True)

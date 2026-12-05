@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the user-unit snapshot when Claude asks (a request file in Claude's own home; carries no input)
+
+[Path]
+PathModified=/home/claude/.local/state/units-request
+Unit=units-export.service
+
+[Install]
+WantedBy=default.target

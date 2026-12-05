@@ -1,0 +1,106 @@
+#!/usr/bin/python3 -I
+"""claude-access — what the `claude` user can and can't touch in /home/levi.
+
+  claude-access list            show the allowlist (any user)
+  claude-access check [-q]      assert it, AS the claude user (Levi: `claude-access check` re-runs itself via
+                                sudo -u claude /usr/local/libexec/claude-session --check)
+
+Secrets are tested with stat() + access() only — never opened, never read (no getxattr either: that counts as a
+read for kernel audit). A secret that turns out readable is a FAIL, which is the whole point of the claude user.
+Design: ~/Documents/claude-user-design.md"""
+import grp, os, pwd, sys, tempfile
+
+LEVI = "/home/levi"
+ALLOW = os.path.join(LEVI, ".config/claude-user/allowlist.txt")
+STAGE = "/home/claude/stage"
+BAD_GROUPS = {"wheel", "docker", "libvirt", "disk", "adm", "kvm"}
+
+
+def load(path=ALLOW):
+    rules = []
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            kind, _, rel = line.partition(" ")
+            rel = rel.strip()
+            if kind not in ("r", "ro", "rw", "no") or not rel or rel.startswith("/") or ".." in rel.split("/"):
+                sys.exit(f"claude-access: bad line {n} in {path}: {line!r}")
+            rules.append((kind, rel))
+    return rules
+
+
+def readable(p):
+    """True/False without opening: stat (needs traverse) then access(R_OK). None = doesn't exist."""
+    try:
+        os.stat(p)
+    except PermissionError:
+        return False
+    except FileNotFoundError:
+        return None
+    return os.access(p, os.R_OK)
+
+
+def check(quiet=False):
+    res = []
+    ok = lambda good, what: res.append((good, what))
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    if me != "claude":
+        if os.path.exists("/usr/local/libexec/claude-session"):
+            os.execvp("sudo", ["sudo", "-u", "claude", "/usr/local/libexec/claude-session", "--check"] + (["-q"] if quiet else []))
+        sys.exit("claude-access check: run as the claude user (claude-user not installed?)")
+    groups = {grp.getgrgid(g).gr_name for g in os.getgroups()}
+    ok("levi-claude" in groups, "claude is in levi-claude")
+    ok(not (groups & BAD_GROUPS), f"claude is in no root-equivalent group ({', '.join(sorted(groups & BAD_GROUPS)) or 'none'})")
+    try:
+        os.listdir(LEVI); ok(False, "/home/levi is traverse-only (listing it must fail)")
+    except PermissionError:
+        ok(True, "/home/levi is traverse-only")
+    for kind, rel in load():
+        p = os.path.join(LEVI, rel)
+        r = readable(p)
+        if kind == "no":
+            ok(r is not True, f"secret unreadable: ~/{rel}" + (" (absent)" if r is None else ""))
+        elif r is None:
+            ok(True, f"~/{rel} (absent, skipped)")
+        else:
+            ok(r, f"readable: ~/{rel}")
+            if kind == "rw":
+                try:
+                    fd, t = tempfile.mkstemp(prefix=".claude-access-", dir=p); os.close(fd)
+                    os.unlink(t)
+                    ok(True, f"writable: ~/{rel}")
+                except OSError as e:
+                    ok(False, f"writable: ~/{rel} ({e.strerror})")
+            elif kind in ("r", "ro"):
+                ok(not os.access(p, os.W_OK), f"not writable: ~/{rel}")
+    for f in ("/etc/cron.deny", "/etc/at.deny"):      # scheduled jobs would run outside Claude Code (no guard)
+        try: denied = "claude" in open(f).read().split()
+        except OSError: denied = False
+        ok(denied, f"no scheduled jobs: claude listed in {f}")
+    try:
+        fd, t = tempfile.mkstemp(prefix=".claude-access-", dir=STAGE); os.close(fd); os.unlink(t)
+        ok(True, f"writable: {STAGE}")
+    except OSError as e:
+        ok(False, f"writable: {STAGE} ({e.strerror})")
+    bad = [w for g, w in res if not g]
+    if not quiet:
+        for g, w in res:
+            print(("  ✔ " if g else "  ✘ ") + w)
+    print(f"claude-access: {len(res) - len(bad)}/{len(res)} ok" + ("" if not bad else " — FAIL: " + "; ".join(bad)))
+    return 0 if not bad else 1
+
+
+def main(a):
+    if a[:1] == ["list"]:
+        for kind, rel in load():
+            print(f"{kind:3} ~/{rel}")
+        return 0
+    if a[:1] == ["check"]:
+        return check("-q" in a)
+    print(__doc__); return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

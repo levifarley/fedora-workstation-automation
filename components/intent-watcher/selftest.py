@@ -382,6 +382,48 @@ body = m.digest_text(d.c, time.time() - 86400, for_email=True)
 check("digest email goes out daily with the nightly results even when there are no alerts", "✔ backup" in body and "⚠ verify" in body)
 m.nightly_lines = lambda t0: []
 
+# ---------------------------------------------------------------- the claude Unix user (2026-12-04)
+_saved = (m.CLAUDE_UID, m.CLAUDE_HOME)
+m.CLAUDE_UID, m.CLAUDE_HOME = "1500", "/home/claude"
+CCU = "/home/claude/.local/share/claude/versions/2.1.340"            # Claude Code installed for the claude user
+check("claude user's Claude Code binary counts as the app", CCU.startswith(m.CLAUDE_BIN_DIRS))
+d = fresh("x"); d.proc = m.Proc(d); d.proc.live_info = lambda pid: None
+check("attribution: uid=claude on the record → claude", d.proc.actor(6001, auid="1000", uid="1500", euid="1500") == "claude")
+check("attribution: sudo started by claude (euid 0, uid claude) → claude", d.proc.actor(6002, auid="1000", uid="1500", euid="0") == "claude")
+d.proc.remember(6100, {"ppid": 1, "exe": "/usr/bin/bash", "argv": ["bash"], "tty": False, "uid": "1500", "euid": "1500"})
+check("attribution: child of a claude-uid process that exited → claude", d.proc.actor(6101, ppid=6100, auid="1000", uid="0", euid="0") == "claude")
+d.proc.live_info = lambda pid: {"ppid": 1, "exe": "/usr/bin/bash", "claude_env": False, "tty": True, "uids": ["1000"] * 4}
+check("attribution: Levi in a terminal (uid 1000, auid 1000) → you", d.proc.actor(6200, hint_tty=True, auid="1000", uid="1000", euid="1000") == "you")
+scc = {"auid": "1000", "uid": "1500", "euid": "1500", "success": "no"}
+d = fresh("claude")
+d.on_secret_read([f"{H}/.ssh/id_ed25519"], "/usr/bin/cat", "cat", 10, 9, "claude", scc, denied=True)
+check("claude user's command tries your key, OS refuses → still critical + lockdown (transparency)",
+      sev_max(d) == m.CRIT and os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_claude_denied([f"{H}/.config/gh/hosts.yml"], "/usr/bin/cat", "cat", 10, 9, "claude", scc)
+check("refused at the folder (only the denied rule fires) on a secret → critical + lockdown", sev_max(d) == m.CRIT and os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_claude_denied([f"{H}/.config/gh/hosts.yml"], CCU, "2.1.340", 10, 9, "claude", scc)
+check("the Claude Code app (claude user) refused your gh login at startup → recorded, no alert/lockdown",
+      0 < sev_max(d) <= m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_claude_denied([f"{H}/Documents/taxes.pdf"], "/usr/bin/cat", "cat", 10, 9, "claude", scc)
+check("OS refuses Claude an ordinary file of yours → on record (low), no alert",
+      sev_max(d) == m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_secret_read(["/home/claude/.claude/.credentials.json"], CCU, "2.1.340", 10, 9, "claude", dict(scc, success="yes"))
+check("Claude Code (claude user) refreshing its OWN login → nothing", sev_max(d) == m.INFO)
+d = fresh("claude")
+d.on_secret_read([f"{H}/.claude/.credentials.json"], CCU, "2.1.340", 10, 9, "claude", scc, denied=True)
+check("…but the claude-user app trying YOUR Claude login is on record", sev_max(d) == m.LOW)
+d = fresh("claude")
+d.on_secret_read(["/home/claude/.claude/.credentials.json"], "/usr/bin/cat", "cat", 10, 9, "claude", dict(scc, success="yes"))
+check("`cat` of Claude's own login by a command → still a bypass", sev_max(d) == m.CRIT)
+d = fresh("claude")
+d.on_secret_read([f"{H}/.ssh/id_ed25519"], "/usr/bin/ssh", "ssh", 10, 9, "claude", scc, denied=True)
+check("ssh run as the claude user on your key: no known-reader pass → critical", sev_max(d) == m.CRIT)
+m.CLAUDE_UID, m.CLAUDE_HOME = _saved
+
 import shutil; shutil.rmtree(tmp, ignore_errors=True); shutil.rmtree(jt, ignore_errors=True)
 print(f"{n - bad}/{n} intent-watcher checks correct")
 sys.exit(1 if bad else 0)

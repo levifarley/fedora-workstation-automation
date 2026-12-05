@@ -14,7 +14,14 @@ usage:
 """
 import calendar, glob, json, os, re, shutil, subprocess, sys, time, xml.etree.ElementTree as ET
 
-HOME = os.path.expanduser("~")
+def _levi_home():
+    """Levi's home, also when run as the `claude` user (whose ~ is /home/claude): read it from the root-owned marker."""
+    import pwd
+    if pwd.getpwuid(os.getuid()).pw_name == "claude":
+        try: return open("/etc/claude-code/protected-home").read().strip() or "/home/levi"
+        except OSError: return "/home/levi"
+    return os.path.expanduser("~")
+HOME = _levi_home()
 TTY = sys.stdout.isatty()
 def c(code, s): return f"\033[{code}m{s}\033[0m" if TTY else s
 B, DIM, RED, GRN, YEL, CYN, MAG = "1", "2", "31", "32", "33", "36", "35"

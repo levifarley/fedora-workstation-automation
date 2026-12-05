@@ -1,0 +1,8 @@
+
+<!-- claude-user: managed by ~/.config/claude-user/install.sh --cutover -->
+## You run as the `claude` Unix user
+- `~` and `$HOME` mean /home/claude. Levi's home is /home/levi: **~/Projects is read-write; everything else there is read-only or unreadable to you** (OS-enforced, see /home/levi/Documents/claude-user-design.md).
+- To change any other file of Levi's (scripts in /home/levi/.local/bin, /home/levi/.config/<tool>, his docs…): write the **whole new file** to `/home/claude/stage/<same path relative to /home/levi>` (e.g. `/home/claude/stage/.local/bin/watcher`), starting from a copy of the live file (`mkdir -p` the stage folder first — it may not exist: `mkdir -p /home/claude/stage/.local/bin && cp /home/levi/.local/bin/watcher /home/claude/stage/.local/bin/`), then tell Levi to run `promote` (he reviews the diff). Never try to write the live file — the guard refuses it.
+- After a promote, Levi runs any install.sh himself, as before.
+- Your memory and settings live in /home/claude/.claude (Levi can read them).
+<!-- /claude-user -->
