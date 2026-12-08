@@ -600,30 +600,46 @@ def claude_guard_decides_correctly():
 
 @test("security")
 def claude_activity_is_audited():
+    """Every Claude Code process that ran commands in the last 24h must be in the guard's audit log.
+    Evidence independent of the hooks: kernel audit sees each Bash tool call as `bash -c "source …/.claude/shell-snapshots/…"`
+    whose parent is the Claude Code process — the same pid the guard logs as `pp` (also on session-start, so `!` commands
+    count too). Hooks off → the kernel still sees the commands, the audit log doesn't → fail.
+    Not transcripts (12-08): Claude Code writes them 0600 (ACL mask ---, Levi can't read them) and touches old ones on resume."""
     if not os.path.exists("/etc/claude-code/managed-settings.json"): raise Skip("guard not installed")
-    # only sessions newer than the guard install count (restored transcripts keep their old timestamps)
     since = max(time.time() - 86400, os.path.getmtime("/etc/claude-code/managed-settings.json"))
-    # A transcript's mtime is not activity (12-06/12-08: files got touched with no session → false alarms). Count a session
-    # only when its transcript shows a tool call in the window — and then demand THAT session's id in the audit log.
-    from datetime import datetime
-    active = set()
-    for f in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl") + glob.glob("/home/claude/.claude/projects/*/*.jsonl"):
-        try:                                       # /home/claude: sessions of the claude user (readable via levi-claude)
-            if os.path.getmtime(f) <= since: continue
-            for line in open(f, errors="ignore"):
-                if '"tool_use"' not in line: continue
-                d = json.loads(line); ts = d.get("timestamp")
-                if ts and datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() > since:
-                    active.add((d.get("sessionId") or os.path.basename(f))[:8]); break
-        except (OSError, ValueError): continue
-    if not active: raise Skip("no Claude tool use in the last 24h")
-    sids = set()
-    for line in run(["journalctl", "-t", "claude-audit", "--since", "-25h", "-o", "cat", "--no-pager"]).stdout.splitlines():
-        try: sids.add(json.loads(line).get("sid"))
+
+    def journal(since_ts, *match):
+        r = run(["journalctl", "--since", f"@{int(since_ts)}", "-o", "json", "--no-pager", *match], timeout=90)
+        for line in r.stdout.splitlines():
+            try: d = json.loads(line)
+            except ValueError: continue
+            if isinstance(d.get("MESSAGE"), str): yield d
+
+    runs = set()                                    # (boot, audit id) of each Bash tool command
+    for d in journal(since, "_TRANSPORT=audit", "_AUDIT_TYPE_NAME=EXECVE", "--grep", 'a1="-c" a2=736F75726365'):   # a2 = hex "source"
+        a2 = d.get("_AUDIT_FIELD_A2", "")
+        try: a2 = bytes.fromhex(a2).decode(errors="ignore")
         except ValueError: pass
-    missing = sorted(active - sids)
-    return ok(not missing, f"Claude session(s) {', '.join(missing)} used tools in the last 24h but never reached the audit log — "
-              "hooks may be disabled", f"{len(active)} active session(s), all audited")
+        if "/.claude/shell-snapshots/" in a2: runs.add((d["_BOOT_ID"], d["_AUDIT_ID"]))
+    if not runs: raise Skip("Claude ran no commands in the last 24h")
+    procs = {}                                      # (boot, Claude Code pid) -> commands run
+    ids = sorted({i for _, i in runs})
+    for k in range(0, len(ids), 200):
+        for d in journal(since, "_TRANSPORT=audit", "_AUDIT_TYPE_NAME=SYSCALL", *[f"_AUDIT_ID={i}" for i in ids[k:k + 200]]):
+            m = re.search(r"\bppid=(\d+)", d["MESSAGE"])
+            if m and (d.get("_BOOT_ID"), d.get("_AUDIT_ID")) in runs:
+                key = (d["_BOOT_ID"], m[1]); procs[key] = procs.get(key, 0) + 1
+    if not procs: raise AssertionError(f"kernel audit saw {len(runs)} Claude command(s) but not their parent process — audit rules changed?")
+    audited = set()                                 # a week back: a long session's session-start can predate the window
+    for d in journal(since - 6 * 86400, "-t", "claude-audit"):
+        try: pp = json.loads(d["MESSAGE"]).get("pp")
+        except (ValueError, AttributeError): continue
+        if pp: audited.add((d.get("_BOOT_ID"), str(pp)))
+    missing = {pid: n for (boot, pid), n in procs.items() if (boot, pid) not in audited}
+    return ok(not missing,
+              "Claude Code process(es) ran commands the guard never logged — hooks may be disabled: "
+              + ", ".join(f"pid {p} ({n} command{'s' * (n > 1)})" for p, n in missing.items()),
+              f"{sum(procs.values())} commands from {len(procs)} Claude Code process(es), all audited")
 
 @test("security")
 def claude_guard_v2_settings():
