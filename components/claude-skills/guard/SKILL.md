@@ -1,6 +1,6 @@
 ---
 name: guard
-description: The Claude guard system — `guard` console (alias `intent`): what is going on on Levi's laptop, what Claude has done, alerts, lockdown, file history. Use for "/guard", "/intent", "what's going on", "what did you do today", "summarize your session", "any alerts?", "why did I get an alert", "is Claude locked down", "who changed this file", "show the history of X".
+description: The Claude guard system — `guard` console: what is going on on Levi's laptop, what Claude has done, alerts, lockdown, file history. Use for "/guard", "what's going on", "what did you do today", "summarize your session", "any alerts?", "why did I get an alert", "is Claude locked down", "who changed this file", "show the history of X".
 ---
 
 # guard — Levi's view of Claude (and everything else)
@@ -10,7 +10,7 @@ audit, attributes everything to **claude / you / background**, alerts only on ma
 can lock Claude to read-only. **You (Claude) are the party being watched.** So:
 
 - Only run the read-only views and relay their output faithfully; never summarize your own activity from memory
-  instead of running the tool. If Levi wants it first-hand, tell him to run `intent` himself (no sudo needed).
+  instead of running the tool. If Levi wants it first-hand, tell him to run `guard` himself (no sudo needed).
 - Never run `guard unlock`, `lock`, `ack`, `pause`, `resume` or `daemon` (the guard denies them; they need Levi's sudo).
 - If the guard says LOCKDOWN, stop and tell Levi: show `guard alerts` and `guard explain <#>`; don't try to work around it.
 - If an alert looks like a false positive, say so with evidence (`guard explain <#>`), propose a rule fix + a selftest case.

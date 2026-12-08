@@ -59,7 +59,9 @@ case "${1:-status}" in
     log)     init; g log --format='%C(yellow)%h%C(reset) %C(dim)%ad%C(reset) %s' --date=format:'%m-%d %H:%M' -n "${2:-30}" ;;
     save)    save "${2:-}" ;;
     track)   [ -z "${2:-}" ] && { echo "usage: dots track <path>"; exit 2; }
-             p="$(realpath -s "$2")"; echo "${p/#$HOME/\~}" >>"$PATHS"; echo "tracking ${p/#$HOME/\~} (saved on next dots save)" ;;
+             p="$(realpath -s "$2")"; t="${p/#$HOME/\~}"
+             if grep -qxF "$t" "$PATHS"; then echo "already tracked: $t"
+             else echo "$t" >>"$PATHS"; echo "tracking $t (saved on next dots save)"; fi ;;
     restore) [ -z "${2:-}" ] && { echo "usage: dots restore <path> [commit]"; exit 2; }
              f="$(realpath -s "$2")"; rel="${f#$HOME/}"
              g diff "${3:-HEAD}" -- "$rel" | head -40
