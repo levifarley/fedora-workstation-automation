@@ -7,6 +7,7 @@
 
 Secrets are tested with stat() + access() only — never opened, never read (no getxattr either: that counts as a
 read for kernel audit). A secret that turns out readable is a FAIL, which is the whole point of the claude user.
+group: Claude
 Design: ~/Documents/claude-user-design.md"""
 import grp, os, pwd, sys, tempfile
 

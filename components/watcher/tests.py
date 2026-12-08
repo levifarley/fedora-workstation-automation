@@ -603,12 +603,27 @@ def claude_activity_is_audited():
     if not os.path.exists("/etc/claude-code/managed-settings.json"): raise Skip("guard not installed")
     # only sessions newer than the guard install count (restored transcripts keep their old timestamps)
     since = max(time.time() - 86400, os.path.getmtime("/etc/claude-code/managed-settings.json"))
-    recent = [f for f in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl") + glob.glob("/home/claude/.claude/projects/*/*.jsonl")
-              if os.path.getmtime(f) > since]       # /home/claude: sessions of the claude user (readable via levi-claude)
-    if not recent: raise Skip("no Claude sessions in the last 24h")
-    n = len(run(["journalctl", "-t", "claude-audit", "--since", "-24h", "-o", "cat", "--no-pager"]).stdout.splitlines())
-    return ok(n > 0, "Claude Code was used in the last 24h but nothing reached the audit log — hooks may be disabled",
-              f"{n} audited actions in 24h")
+    # A transcript's mtime is not activity (12-06/12-08: files got touched with no session → false alarms). Count a session
+    # only when its transcript shows a tool call in the window — and then demand THAT session's id in the audit log.
+    from datetime import datetime
+    active = set()
+    for f in glob.glob(f"{HOME}/.claude/projects/*/*.jsonl") + glob.glob("/home/claude/.claude/projects/*/*.jsonl"):
+        try:                                       # /home/claude: sessions of the claude user (readable via levi-claude)
+            if os.path.getmtime(f) <= since: continue
+            for line in open(f, errors="ignore"):
+                if '"tool_use"' not in line: continue
+                d = json.loads(line); ts = d.get("timestamp")
+                if ts and datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() > since:
+                    active.add((d.get("sessionId") or os.path.basename(f))[:8]); break
+        except (OSError, ValueError): continue
+    if not active: raise Skip("no Claude tool use in the last 24h")
+    sids = set()
+    for line in run(["journalctl", "-t", "claude-audit", "--since", "-25h", "-o", "cat", "--no-pager"]).stdout.splitlines():
+        try: sids.add(json.loads(line).get("sid"))
+        except ValueError: pass
+    missing = sorted(active - sids)
+    return ok(not missing, f"Claude session(s) {', '.join(missing)} used tools in the last 24h but never reached the audit log — "
+              "hooks may be disabled", f"{len(active)} active session(s), all audited")
 
 @test("security")
 def claude_guard_v2_settings():
@@ -709,6 +724,7 @@ def disk_health_report():
 # ------------------------------------------------------------------ configs
 @test("configs")
 def shell_configs_parse():
+    if AS_CLAUDE: raise Skip("run as claude: ~/.bashrc is Levi's only (checked in his nightly run)")
     bad = [f for f in glob.glob(f"{HOME}/.bashrc.d/*") + [f"{HOME}/.bashrc"] if run(["bash", "-n", f]).returncode]
     return ok(not bad, f"syntax errors: {bad}", "bashrc + bashrc.d ok")
 
@@ -776,6 +792,7 @@ def ssh_key_private():
 @test("configs")
 def code_projects_sandboxed():
     """Claude in ~/Projects/* runs its commands in the sandbox (sandbox-project); home-directory Claude is left alone."""
+    if AS_CLAUDE: raise Skip("run as claude: project sandbox settings are Levi's (checked in his nightly run)")
     import runpy
     sp = runpy.run_path(f"{HOME}/.local/bin/sandbox-project", run_name="sandbox_lib")
     projs = sp["projects"]()

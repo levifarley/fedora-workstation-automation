@@ -9,6 +9,7 @@
 Claude writes /home/claude/stage/<path relative to /home/levi>. Only `r` entries of the allowlist
 (~/.config/claude-user/allowlist.txt) can be promoted; symlinks, setuid/setgid, devices, `no` secrets refused.
 Each promoted file is logged (journal tag claude-promote) and its stage copy removed.
+group: Claude
 Design: ~/Documents/claude-user-design.md"""
 import grp
 import difflib, os, stat, subprocess, sys

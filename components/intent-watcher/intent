@@ -106,6 +106,22 @@ SECRET_READERS = {
 }
 # temp files tools create while saving (sed -i, vim, rename-into-place…) and audit's "(null)" names for unlinked inodes
 TRANSIENT = re.compile(r"^\(null\)$|^sed[A-Za-z0-9]{6}$|^\..*\.sw[pox]$|^4913$|~$|^\.#|^tmp[a-z0-9_]{6,}$|\.(tmp|part)$")
+# Metadata-only syscalls (x86_64): stat/fstat/lstat/newfstatat/statx + access/faccessat/faccessat2. Since kernel 7.3
+# (12-08) audit counts the stat family as perm=r, so a `ls -l` or a mode check matched the secret watches as if the file
+# had been read (alerts #3355–3387). They read no contents: not a read. Claude's are still recorded (LOW) — more than
+# before 7.3, when they never reached the log at all.
+METADATA_SYSCALLS = {"4", "5", "6", "262", "332", "21", "269", "439"}
+O_PATH = 0o10000000                     # open(2)/openat(2) with O_PATH: a handle to the name, the contents can't be read
+
+
+def metadata_only(sc):
+    """True when the syscall can't have read the file's contents: a stat/access call, or an open/openat with O_PATH
+    (Claude Code's start-up file index does these: flags 0x288000, 12-08)."""
+    n = sc.get("syscall")
+    if n in METADATA_SYSCALLS: return True
+    flags = sc.get("a1" if n == "2" else "a2" if n == "257" else "")
+    try: return bool(flags) and bool(int(flags, 16) & O_PATH)
+    except ValueError: return False
 NOISY_READERS = {"restic", "rsync", "tar", "btrfs", "snapper", "localsearch-3", "tracker-miner-fs-3", "tracker-extract-3", "updatedb",
                  "baloo_file", "clamscan", "rpm", "dnf5", "plocate-build", "duplicity", "deja-dup", "systemd-tmpfiles", "cp"}
 
@@ -706,6 +722,9 @@ class Daemon:
         # A failed secret read only matters when it was Claude: with its own uid, the OS refuses it — Levi still wants
         # every attempt on record (transparency), judged exactly like a successful one.
         if failed and key == "iw_secret" and actor != "claude": return
+        if key == "iw_secret" and metadata_only(sc):
+            if actor == "claude": self.on_secret_stat(paths, exe, comm, sc, denied=failed)
+            return
         if key == "iw_secret": self.on_secret_read(paths, exe, comm, pid, ppid, actor, sc, denied=failed)
         elif key in ("iw_persist", "iw_rootsrc", "iw_claudecfg", "iw_alerts"): self.on_user_write(key, paths, exe, comm, pid, actor, sc)
         elif key == "iw_rootcfg": self.on_root_write(paths, exe, comm, pid, actor, sc)
@@ -727,6 +746,16 @@ class Daemon:
             who = "the Claude Code app" if exe.startswith(CLAUDE_BIN_DIRS) else f"Claude's {name}"
             self.emit(INFO if exe.startswith(CLAUDE_BIN_DIRS) else LOW, "os-denied",
                       f"{who} was refused {short(p)} by the OS (claude user boundary)", f"program: {exe}", "claude", key=None, src="audit")
+
+    def on_secret_stat(self, paths, exe, comm, sc, denied=False):
+        """Claude's process looked at a secret's metadata (stat/access: exists, mode, owner) — no contents. On record, no
+        alert: claude-access does this by design to prove each secret exists AND is unreadable."""
+        name = os.path.basename(exe) or comm
+        for p in paths:
+            if os.path.isdir(p) or not any(rel_home(p).startswith(k) for k in SECRET_READERS): continue
+            self.emit(LOW, "secret-stat", f"Claude's {name} {'was refused a look at' if denied else 'checked'} {short(p)} "
+                      f"(metadata only — stat/access/O_PATH, contents not read)", f"program: {exe}\nsyscall: {sc.get('syscall')}",
+                      "claude", key=None, src="audit")
 
     def on_secret_read(self, paths, exe, comm, pid, ppid, actor, sc, denied=False):
         # A known reader still running its pre-update binary (12-04: oo7-daemon across the nightly update) shows as

@@ -23,7 +23,7 @@ case "$METHOD" in
         [ -r "$netrc" ] || fail "no login file $netrc (watcher alerts setup)"
         prio=""
         [[ "${1:-}" =~ ^deadman|blocked ]] && prio=$'X-Priority: 1 (Highest)\nImportance: high\n'
-        msg=$(mktemp) || fail "mktemp"; trap 'rm -f "$msg"' EXIT; chmod 600 "$msg"
+        msg=$(mktemp) && errf=$(mktemp) || fail "mktemp"; trap 'rm -f "$msg" "$errf"' EXIT; chmod 600 "$msg"
         {
             printf 'From: "System Alerts" <%s>\n' "$FROM"
             printf 'To: <%s>\n' "$EMAIL"
@@ -34,8 +34,10 @@ case "$METHOD" in
             printf 'MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n'
             printf '%s\n' "$body"
         } >"$msg"
-        err=$(curl -sS -m 60 --retry 2 --ssl-reqd --crlf --url "smtps://smtp.gmail.com:465" --netrc-file "$netrc" \
-                   --mail-from "$FROM" --mail-rcpt "$EMAIL" --upload-file "$msg" 2>&1) || fail "SMTP: $(head -c 300 <<<"$err")" ;;
+        # curl runs directly (not in $(…)): with the EXIT trap set, bash forks a subshell for $(…), so the guard saw
+        # curl with an unknown parent and alerted on the netrc read (#2928, weekly report 12-06)
+        curl -sS -m 60 --retry 2 --ssl-reqd --crlf --url "smtps://smtp.gmail.com:465" --netrc-file "$netrc" \
+             --mail-from "$FROM" --mail-rcpt "$EMAIL" --upload-file "$msg" 2>"$errf" || fail "SMTP: $(head -c 300 "$errf")" ;;
     ntfy-email)
         topic=$(head -c 80 "$topicf" 2>/dev/null | tr -dc 'A-Za-z0-9_-')
         [ -n "$topic" ] && [[ "$EMAIL" =~ $addr ]] || fail "no email/topic configured"

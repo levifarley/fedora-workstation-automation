@@ -10,6 +10,7 @@ set -euo pipefail
 S="$HOME/.config/claude-user"; L=/home/levi; CH=/home/claude; G=levi-claude; CUID=1500; GID=1501
 [ "$(id -un)" = levi ] && [ "$HOME" = "$L" ] || { echo "run as levi, without sudo"; exit 1; }
 mode="${1:-}"
+command -v setfacl >/dev/null || { echo "▶ installing acl (setfacl)"; sudo dnf -y -q install acl; }   # not on Fedora Cloud (smoke 12-04); before the selftest, which uses it (smoke 12-08)
 python3 -I "$S/selftest.py" | tail -1 || { echo "✘ selftest failed — not installing"; exit 1; }
 
 if [ "$mode" = --rollback ]; then
@@ -22,7 +23,6 @@ if [ "$mode" = --rollback ]; then
     echo "✔ claude runs as levi again ($old)"; exit 0
 fi
 
-command -v setfacl >/dev/null || { echo "▶ installing acl (setfacl)"; sudo dnf -y -q install acl; }   # not on Fedora Cloud (smoke 12-04)
 
 echo "▶ group $G + user claude (no password, no sudo, journal read)"
 getent group $G >/dev/null || sudo groupadd -g $GID $G

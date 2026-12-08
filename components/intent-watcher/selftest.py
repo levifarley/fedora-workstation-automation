@@ -243,6 +243,36 @@ d.t_presence = 0; m.desktop_presence = lambda: (False, "screen locked")
 check("auto: screen locked → away (and the flip is logged)", d.together() is False and
       d.c.execute("select count(*) from events where kind='presence'").fetchone()[0] == 1)
 
+# kernel 7.3 (12-08): stat-family syscalls match perm=r watches — metadata is not a read; a real read still is
+for who, exe, comm in (("background", "/usr/bin/python3.15", "python3"), ("claude", "/usr/bin/python3.15", "claude-access")):
+    d = fresh(who)
+    d.on_secret_stat([f"{H}/.config/watcher/ntfy-topic"], exe, comm, {"syscall": "262"}) if who == "claude" else None
+    check(f"FP (12-08): {who} stat'ing a secret → {'LOW record' if who == 'claude' else 'nothing'}, no alert/lockdown",
+          sev_max(d) <= (m.LOW if who == "claude" else m.INFO) and not mails and not os.path.exists(m.LOCKDOWN))
+check("metadata syscalls cover stat, newfstatat, statx, access — never open/read",
+      {"4", "262", "332", "21"} <= m.METADATA_SYSCALLS and not ({"0", "2", "17", "257", "437"} & m.METADATA_SYSCALLS))
+d = fresh("claude")
+d.on_secret_read([f"{H}/.config/watcher/ntfy-topic"], "/usr/bin/python3.15", "python3", 10, 9, "claude", {"auid": "1000", "success": "yes", "syscall": "257"})
+check("…while Claude's process OPENING the same secret → still critical + lockdown", sev_max(d) == m.CRIT and os.path.exists(m.LOCKDOWN))
+
+# …and through the real dispatch (on_audit), with the records kernel 7.3 produced at 12:47 on 12-08
+def rec(syscall, uid, comm, path, success="yes"):
+    return [{"type": "SYSCALL", "key": "iw_secret", "ts": "1", "pid": "16153", "ppid": "16151", "syscall": syscall, "success": success,
+             "auid": "1000", "uid": uid, "euid": uid, "exe": "/usr/bin/python3.15", "comm": comm, "tty": "(none)"},
+            {"type": "PATH", "name": path, "nametype": "NORMAL"}]
+for who, uid in (("background", "1000"), ("claude", str(m.CLAUDE_UID or 1500))):
+    d = fresh(who); d.proc.actor = lambda *a, _w=who, **k: _w
+    d.on_audit(rec("262", uid, "claude-access", f"{H}/.config/watcher/smtp-netrc"))
+    check(f"dispatch: {who} newfstatat on a secret → no alert, no lockdown", sev_max(d) <= m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
+d = fresh("claude"); d.proc.actor = lambda *a, **k: "claude"
+d.on_audit(rec("257", str(m.CLAUDE_UID or 1500), "cat", f"{H}/.config/watcher/smtp-netrc"))
+check("dispatch: Claude's openat on a secret → critical + lockdown", sev_max(d) == m.CRIT and os.path.exists(m.LOCKDOWN))
+r = rec("257", str(m.CLAUDE_UID or 1500), "claude", f"{H}/.config/watcher/smtp-netrc"); r[0]["a2"] = "288000"   # O_PATH|O_CLOEXEC
+d = fresh("claude"); d.on_audit(r)
+check("dispatch: an O_PATH openat (no contents readable) → no alert, no lockdown", sev_max(d) <= m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
+for a2 in ("0", "80000", "88000", "80241"):     # O_RDONLY, +O_CLOEXEC, +O_LARGEFILE, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC
+    check(f"real open flags 0x{a2} are never metadata-only", not m.metadata_only({"syscall": "257", "a2": a2}))
+
 # Zed's agent panel runs its own copy of Claude Code: its start-up file reads are app internals, not a stranger
 d = fresh("background")
 zed = f"{H}/.local/share/zed/external_agents/registry/claude-acp/v_0.113.0_x/claude"
