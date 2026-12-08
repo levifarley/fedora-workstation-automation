@@ -24,7 +24,7 @@
       "Read(//home/levi/.config/watcher/smtp-netrc)", "Read(//home/levi/.dotfiles/**)",
       "Read(//home/levi/.claude/.credentials.json)", "Read(//home/levi/.config/gh/hosts.yml)",
       "Edit(//home/levi/Projects/**/.git/hooks/**)", "Edit(//home/levi/Projects/**/.git/config)",
-      "Edit(//etc/claude-code/**)", "Edit(//usr/local/bin/claude-guard)", "Edit(//etc/intent-watcher/**)", "Edit(//usr/local/bin/intent)",
+      "Edit(//etc/claude-code/**)", "Edit(//usr/local/bin/claude-guard)", "Edit(//etc/intent-watcher/**)", "Edit(//usr/local/bin/intent)", "Edit(//usr/local/bin/guard)",
       "mcp__claude_ai_Google_Drive__share_file", "mcp__claude_ai_Google_Drive__trash_file"
     ],
     "ask": [

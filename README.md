@@ -20,8 +20,9 @@ which swaps personal details for placeholders and refuses to finish if anything 
 | | Component | What it does |
 |---|---|---|
 | 👁 | [`watcher`](components/watcher) | Oversees every scheduled job, runs a 57-test end-to-end suite, auto-fixes safe problems, sends alerts, weekly report |
-| 🛡 | [`claude-guard`](components/claude-guard) | Root-owned hook that sees every AI agent action **before** it runs, parses it like a shell and resolves every file it touches: blocks, asks or logs. [Deep dive ↓](#the-claude-guard-in-depth) |
-| 🧭 | [`intent-watcher`](components/intent-watcher) | Root service + kernel audit: what *actually* happened, done by the AI, by me, or by something else. Alerts only on malicious activity or root that isn't me; can lock the AI to read-only. [↓](#the-intent-watcher-trust-but-verify) |
+| 🛡 | **Claude guard** — one system, one command (`guard`) | Watches the AI agent before and after it acts. [Deep dive ↓](#the-claude-guard-in-depth) |
+| | ↳ [`claude-guard`](components/claude-guard) (before) | Root-owned hook that sees every AI agent action **before** it runs, parses it like a shell and resolves every file it touches: blocks, asks or logs |
+| | ↳ [`intent-watcher`](components/intent-watcher) (after) | Root service + kernel audit: what *actually* happened, done by the AI, by me, or by something else. Alerts only on malicious activity or root that isn't me; can lock the AI to read-only. [↓](#the-intent-watcher-trust-but-verify) |
 | 👤 | [`claude-user`](components/claude-user) | The AI agent runs as its own Unix user: my secrets are unreadable to it **by the OS**, it writes to a staging area, and I apply its changes with a reviewed `promote`. [↓](#its-own-unix-user-the-os-holds-the-line) |
 | ☠ | [`deadman`](components/deadman) | Remote locate / lock / scrub / wipe, phone-signed orders only; silent alert when the laptop goes online away from home |
 | ☁ | [`backup`](components/backup) | restic → Google Drive, encrypted, nightly; 15-phase `system-restore`, rehearsed in a VM and used for real |

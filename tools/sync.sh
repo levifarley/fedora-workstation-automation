@@ -45,7 +45,7 @@ for f in README.md allowlist.txt install.sh claude-session claude-shim claude-ac
 put .local/lib/levi/tui.py                      shared/tui.py
 put .local/lib/levi/apps.py                     shared/apps.py
 
-# --- intent watcher: root service + kernel audit, attribution, alert policy, lockdown, `intent` console
+# --- intent watcher: root service + kernel audit, attribution, alert policy, lockdown, `guard` console
 for f in intent selftest.py install.sh intent-watcher.service README.md; do put ".config/intent-watcher/$f" "intent-watcher/$f"; done
 
 # --- deadman: remote lock / locate / wipe, phone-signed orders, away-from-home alert

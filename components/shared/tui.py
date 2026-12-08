@@ -12,7 +12,7 @@ Design (settled 2026-11-30):
 intent (root) can't import a file Levi's user can edit, so it carries a copy of this module between the
 `# ---- tui copy` markers; `watcher test` fails if the copy drifts.
 """
-# ---- tui copy (keep identical in /usr/local/bin/intent)
+# ---- tui copy (keep identical in /usr/local/bin/guard)
 import os, shutil, subprocess, sys
 
 TTY = sys.stdout.isatty()

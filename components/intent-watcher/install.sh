@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install/refresh the intent watcher (root-owned, so Claude can't change, stop or silence it). Run in a real terminal:
 #   ~/.config/intent-watcher/install.sh
-# Review first:  diff -u /usr/local/bin/intent ~/.config/intent-watcher/intent   (after the first install)
+# Review first:  diff -u /usr/local/bin/guard ~/.config/intent-watcher/intent   (after the first install)
 # Turn off:      sudo systemctl disable --now intent-watcher && sudo rm /etc/intent-watcher/enabled
 #                (the Claude guard then goes back to alerting by itself)
 set -euo pipefail
@@ -9,8 +9,10 @@ S="$HOME/.config/intent-watcher"; U="$USER"; UIDN=$(id -u)
 python3 -I "$S/selftest.py" "$S/intent" | tail -1 || { echo "✘ selftest failed — not installing"; exit 1; }
 
 echo "▶ program + service"
-sudo install -m 755 -o root -g root "$S/intent" /usr/local/bin/intent
-sudo ln -sfn /usr/local/bin/intent /usr/local/bin/guard        # `guard` = the console for the whole Claude guard system
+# `guard` = the one command for the whole Claude guard system (console + daemon). Until 12-08 the program was
+# /usr/local/bin/intent with guard as a symlink; the old name is removed below, after the service has moved over.
+sudo rm -f /usr/local/bin/guard        # the old symlink: install would write through it into intent
+sudo install -m 755 -o root -g root "$S/intent" /usr/local/bin/guard
 sudo install -m 644 -o root -g root "$S/intent-watcher.service" /etc/systemd/system/intent-watcher.service
 sudo install -d -m 755 -o root -g root /etc/intent-watcher /var/lib/intent-watcher
 
@@ -97,14 +99,15 @@ echo "  $(sudo auditctl -l | grep -c 'iw_') intent-watcher audit rules active"
 
 echo "▶ start (first start records what's there now as your reviewed baseline of root-run sources)"
 echo "$(date -Is)" | sudo tee /etc/intent-watcher/enabled >/dev/null; sudo chmod 644 /etc/intent-watcher/enabled
-sudo restorecon -R /usr/local/bin/intent /etc/systemd/system/intent-watcher.service /etc/intent-watcher /var/lib/intent-watcher /etc/audit/rules.d 2>/dev/null || true
+sudo restorecon -R /usr/local/bin/guard /etc/systemd/system/intent-watcher.service /etc/intent-watcher /var/lib/intent-watcher /etc/audit/rules.d 2>/dev/null || true
 sudo systemctl daemon-reload
 sudo systemctl enable intent-watcher >/dev/null 2>&1
 sudo systemctl restart intent-watcher
 sleep 4
-python3 -I "$S/selftest.py" /usr/local/bin/intent | tail -1
+[ -e /usr/local/bin/intent ] && sudo rm -f /usr/local/bin/intent && echo "  removed the old /usr/local/bin/intent (use: guard)"
+python3 -I "$S/selftest.py" /usr/local/bin/guard | tail -1
 if systemctl is-active --quiet intent-watcher; then
-    echo "✔ intent watcher running. From now on the Claude guard leaves alerting to it. Try: intent"
+    echo "✔ intent watcher running. From now on the Claude guard leaves alerting to it. Try: guard"
 else
     echo "✘ intent-watcher didn't start: journalctl -u intent-watcher -n 30"; exit 1
 fi

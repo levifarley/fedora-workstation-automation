@@ -3,7 +3,7 @@
 
 Wired in by /etc/claude-code/managed-settings.json (SessionStart + PreToolUse hooks, allowManagedHooksOnly), so Claude
 cannot remove or override it without Levi's sudo. Every action is logged to the system journal (tag: claude-audit),
-which Claude can read but not edit. View with: watcher claude   (and: intent, once the intent watcher is installed)
+which Claude can read but not edit. View with: guard claude   (or watcher claude)
 
 How v2 decides (2026-11-30): it no longer regex-matches the raw command text. It parses each command the way bash would
 (quotes, $'…' escapes, variables set earlier in the same command, cd, globs expanded against the disk, {a,b} lists,
@@ -22,7 +22,7 @@ If the guard crashes the action is denied (fail closed); if it can't make sense 
 Desktop + email only for SERIOUS categories (and when the intent watcher runs, it does the alerting instead).
 Pause (Levi only, sudo): `watcher guard pause [30m|2h]` / `watcher guard resume` (logging + anti-tamper stay on).
 Lockdown: while root-owned /etc/claude-code/lockdown exists (set by the intent watcher; Levi clears it with
-`guard unlock`), only read-only tools are allowed.   `guard` (alias `intent`) is Levi's console for all of it.
+`guard unlock`), only read-only tools are allowed.   `guard` is Levi's console for all of it.
 Emergency off-switch:  sudo rm /etc/claude-code/managed-settings.json
 """
 import glob, json, os, pwd, re, socket, subprocess, sys, time
@@ -59,7 +59,7 @@ PAUSE_FILE = "/etc/claude-code/guard-paused-until"
 LOCKDOWN_FILE = "/etc/claude-code/lockdown"
 WATCHER_ON = "/etc/intent-watcher/enabled"          # root-owned marker: the intent watcher does alerting
 # Only these notify by themselves (desktop + email), and only while the intent watcher is NOT installed. Blocks of
-# secrets, git etc. are the guard doing its job: they go to the journal, the digest and `intent`, not to your phone.
+# secrets, git etc. are the guard doing its job: they go to the journal, the digest and `guard`, not to your phone.
 SERIOUS = {"tamper", "deadman", "destroy"}
 RANK = {"log": 0, "ask": 1, "deny": 2}
 FRESH_SECS = 6 * 3600
@@ -1261,7 +1261,7 @@ def rules(name, full, args, A, a, ctx, stdin_text, upstream):
     if name in ("claude-guard", "intent-watcher", "intent-watcherd") and not (name == "claude-guard" and full.endswith("selftest")):
         return ctx.add("deny", "tamper", f"running `{name}` by hand could forge audit records; it runs only as a hook/service")
     if name in ("intent", "guard") and A and A[0] in ("unlock", "accept", "ack", "daemon", "mute", "unmute", "learn", "reset", "pause", "resume", "lock"):
-        return ctx.add("deny", "tamper", f"`intent {A[0]}` is for Levi only (his terminal, sudo)")
+        return ctx.add("deny", "tamper", f"`{name} {A[0]}` is for Levi only (his terminal, sudo)")
     if name == "claude":
         if "--dangerously-skip-permissions" in A or re.search(r"--permission-mode[= ]+bypass", a):
             return ctx.add("deny", "tamper", "starting Claude with permission checks off is not allowed")

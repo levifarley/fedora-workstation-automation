@@ -178,7 +178,7 @@ chk "guard: hook denies \`git push\`" bash -c 'echo "{\"hook_event_name\":\"PreT
 # 3. the intent watcher installs, starts and passes its selftest
 chk "watcher (intent): install.sh" bash ~/.config/intent-watcher/install.sh
 chk "watcher (intent): service running" systemctl is-active --quiet intent-watcher
-chk "watcher (intent): installed selftest" python3 -I ~/.config/intent-watcher/selftest.py /usr/local/bin/intent
+chk "watcher (intent): installed selftest" python3 -I ~/.config/intent-watcher/selftest.py /usr/local/bin/guard
 chk "guard console: guard status" env TUI=0 /usr/local/bin/guard status
 # 3b. the separate claude user (~/Documents/claude-user-design.md): installs, the OS boundary holds, and the guard
 #     still protects Levi's files when it runs with the claude user's $HOME

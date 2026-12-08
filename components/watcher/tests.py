@@ -690,7 +690,7 @@ def installer_smoke_test_recent():
 def ui_layer_copies_match():
     """The interactive look is one module (~/.local/lib/levi/tui.py); the root console (`guard`) carries a copy because
     root must not import Levi's files. They must stay identical."""
-    src, prog = f"{HOME}/.local/lib/levi/tui.py", "/usr/local/bin/intent"
+    src, prog = f"{HOME}/.local/lib/levi/tui.py", "/usr/local/bin/guard"
     if not os.path.exists(src) or not os.path.exists(prog): raise Skip("tui module or guard console not installed")
     def block(t):
         a, b = t.find("\n# ---- tui copy (keep"), t.find("\n# ---- end tui copy")
@@ -703,7 +703,7 @@ def ui_layer_copies_match():
 @test("security")
 def intent_watcher_running():
     """The root intent watcher: running, heartbeat fresh, fed by kernel audit, unmodified, deciding correctly."""
-    prog, src = "/usr/local/bin/intent", f"{HOME}/.config/intent-watcher/intent"
+    prog, src = "/usr/local/bin/guard", f"{HOME}/.config/intent-watcher/intent"
     if not os.path.exists(prog): raise Skip("intent watcher not installed (~/.config/intent-watcher/install.sh)")
     probs = []
     st = os.stat(prog)
@@ -727,7 +727,7 @@ def intent_watcher_running():
     r = run(["python3", "-I", f"{HOME}/.config/intent-watcher/selftest.py", prog], timeout=60)
     if r.returncode != 0: probs.append("selftest: " + r.stdout.strip()[-200:])
     lock = os.path.exists("/etc/claude-code/lockdown")
-    return ok(not probs, "; ".join(probs), "running, audit-fed, selftest OK" + (" — Claude is in LOCKDOWN (intent unlock)" if lock else ""))
+    return ok(not probs, "; ".join(probs), "running, audit-fed, selftest OK" + (" — Claude is in LOCKDOWN (guard unlock)" if lock else ""))
 
 # ------------------------------------------------------------------ disks
 @test("disks")

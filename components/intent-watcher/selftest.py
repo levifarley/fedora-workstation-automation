@@ -1,10 +1,10 @@
 #!/usr/bin/python3 -I
 """selftest — the intent watcher's decisions on synthetic events (temp database, no real alerts, no lockdown).
-Used by install.sh and `watcher test security`.   Usage: python3 -I selftest.py [path-to-intent]"""
+Used by install.sh and `watcher test security`.   Usage: python3 -I selftest.py [path-to-guard]"""
 import importlib.machinery, importlib.util, json, os, shutil, sys, tempfile, time
 sys.dont_write_bytecode = True          # never leave __pycache__ next to the installed program (root-file alert, 11-30)
 
-path = sys.argv[1] if len(sys.argv) > 1 else "/usr/local/bin/intent"
+path = sys.argv[1] if len(sys.argv) > 1 else "/usr/local/bin/guard"
 loader = importlib.machinery.SourceFileLoader("intent_selftest", path)
 spec = importlib.util.spec_from_loader("intent_selftest", loader)
 m = importlib.util.module_from_spec(spec); loader.exec_module(m)
@@ -173,7 +173,7 @@ d.on_exec(10, 9, "/usr/bin/ssh-keygen", "ssh-keygen", ["ssh-keygen", "-Y", "sign
           "claude", {"auid": "1000", "euid": "1000"}, "/tmp")
 check("FP: deadman agent selftest signing with a throwaway key → digest only", sev_max(d) <= m.LOW and not mails)
 d = fresh("background")
-d.on_root_write(["/usr/local/bin/__pycache__/intent.cpython-315.pyc"], "/usr/bin/python3.15", "python3", 10, "background", sc)
+d.on_root_write(["/usr/local/bin/__pycache__/guard.cpython-315.pyc"], "/usr/bin/python3.15", "python3", 10, "background", sc)
 check("FP: python bytecode cache in /usr/local/bin → ignored", sev_max(d) == m.INFO)
 d = fresh("x")
 d.proc = m.Proc(d); d.proc.live_info = lambda pid: None; d.proc.claude_pids = {4242}

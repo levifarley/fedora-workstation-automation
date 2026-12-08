@@ -1,12 +1,12 @@
 #!/usr/bin/python3 -I
-"""guard (alias: intent) — the Claude guard's console + its watcher: what is going on, who did it, is any of it malicious?
+"""guard — the Claude guard's console + its watcher: what is going on, who did it, is any of it malicious?
 
 `guard` is the one command for the Claude guard system: the hook (/usr/local/bin/claude-guard) decides before each
 Claude action; this program watches what actually happened and is where Levi looks, unlocks, pauses and reviews.
 
-Installed root-owned at /usr/local/bin/intent (source: ~/.config/intent-watcher/intent). One program, two jobs:
+Installed root-owned at /usr/local/bin/guard (source: ~/.config/intent-watcher/intent). One program, two jobs:
 
-  intent daemon     the root service (intent-watcher.service). Reads, continuously:
+  guard daemon      the root service (intent-watcher.service). Reads, continuously:
                       • the Claude guard's audit log (every Claude tool call, with the guard's verdict + risk flags)
                       • kernel audit (auditd): every program started in your login session, reads of your secrets,
                         writes to startup/PATH/root-config files — with WHO did it: Claude (its process tree),
@@ -14,7 +14,7 @@ Installed root-owned at /usr/local/bin/intent (source: ~/.config/intent-watcher/
                       • sudo / polkit / su / sshd logs; periodic scans (root-run sources, PATH shadowing,
                         Claude Code settings + MCP servers, listening ports)
                     and decides what deserves your attention.
-  intent [view]     the interactive console (no sudo needed to look).
+  guard [view]      the interactive console (no sudo needed to look).
 
 ALERTS (desktop + email) are reserved for two things, nothing else:
   1. something malicious: a guard bypass confirmed by the kernel (a secret read / protected file written with no
@@ -22,14 +22,14 @@ ALERTS (desktop + email) are reserved for two things, nothing else:
      deadman signing, PATH shadowing of sudo & co), or Claude repeatedly probing guarded actions
   2. something got ROOT that isn't you: root via Claude's process tree, a root password prompt Claude triggered,
      sudo without a terminal, root without sudo/polkit, root-config changes by anything but you or dnf
-Everything else goes to `intent` and, if it matters, the evening digest (one email, only when there's something).
+Everything else goes to `guard` and, if it matters, the evening digest (one email, only when there's something).
 Critical + Claude-caused → LOCKDOWN: /etc/claude-code/lockdown makes the guard refuse every non-read-only tool until
 you run `guard unlock`.
 TOGETHER MODE: while you're at the laptop (desktop unlocked, keyboard/mouse in the last 15 min) alerts show in your shell + the
 digest, no email, and Claude events that would lock down become a shell alert instead. Malicious patterns still lock
 down. Away (locked, idle, phone only): full alerts + lockdown. Override: guard together [3h] | guard away [12h] | guard auto
 
-Views:  intent | guard now | guard claude [24h|7d|<sid>] | guard me [24h] | guard alerts [all] | guard watch
+Views:  guard | guard now | guard claude [24h|7d|<sid>] | guard me [24h] | guard alerts [all] | guard watch
         guard explain <id> | guard changes [24h|7d] | guard history [file] | guard diff <file|version#> | guard digest
 Yours (sudo, your terminal): guard unlock | guard lock [reason] | guard ack <id|all> | guard pause [30m|2h|1d] | guard resume
                              guard together [3h] | guard away [12h] | guard auto
@@ -96,9 +96,9 @@ KNOWN_ROOT_DAEMONS = {"/usr/libexec/gdm-session-worker": {"gdm-session-worker", 
 # and for generic tools the parent program)
 SECRET_READERS = {
     ".ssh/id_": {"ssh", "ssh-add", "ssh-agent", "ssh-keygen", "scp", "sftp", "sshd", "git", "rsync", "mosh", "gnome-keyring-daemon", "gcr-ssh-agent"},
-    ".config/watcher/smtp-netrc": {"curl@watcher-alert", "intent"},
-    ".config/watcher/ntfy-topic": {"head@watcher-alert", "watcher", "deadman", "system-backup", "curl@watcher-alert", "intent"},
-    ".config/watcher/healthchecks-url": {"system-backup", "watcher", "backup", "intent"},
+    ".config/watcher/smtp-netrc": {"curl@watcher-alert", "guard"},
+    ".config/watcher/ntfy-topic": {"head@watcher-alert", "watcher", "deadman", "system-backup", "curl@watcher-alert", "guard"},
+    ".config/watcher/healthchecks-url": {"system-backup", "watcher", "backup", "guard"},
     ".config/gh/hosts.yml": {"gh", "git-credential-gh"},
     ".claude/.credentials.json": {"claude", "node"},
     ".local/share/keyrings": {"gnome-keyring-daemon", "gnome-keyring-d", "seahorse", "/usr/libexec/oo7-daemon"},   # oo7 = Fedora 45's keyring (12-03)
@@ -151,7 +151,7 @@ def db(rw=False):
         c.execute("pragma journal_mode=DELETE")
         c.executescript(SCHEMA)
     else:
-        if not os.path.exists(DB): sys.exit("intent: the intent watcher isn't installed yet (~/.config/intent-watcher/install.sh)")
+        if not os.path.exists(DB): sys.exit("guard: the intent watcher isn't installed yet (~/.config/intent-watcher/install.sh)")
         c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
     c.row_factory = sqlite3.Row
     return c
@@ -861,7 +861,7 @@ class Daemon:
 
     def on_root_write(self, paths, exe, comm, pid, actor, sc):
         name = os.path.basename(exe) or comm
-        if name in ("dnf5", "dnf", "rpm", "dnf-automatic", "packagekitd", "intent", "systemd", "systemd-tmpfiles", "restorecon",
+        if name in ("dnf5", "dnf", "rpm", "dnf-automatic", "packagekitd", "guard", "systemd", "systemd-tmpfiles", "restorecon",
                     "authselect", "sssd", "systemd-sysusers", "ldconfig", "akmods", "dracut", "kernel-install", "firewalld",
                     "NetworkManager", "tailscaled", "chronyd", "rpmdb") or sc.get("auid") in ("4294967295", "unset"):
             return
@@ -1547,7 +1547,7 @@ def cmd_diff(c, args):
 def need_root(args):
     if os.geteuid() != 0:
         if not sys.stdin.isatty(): sys.exit("this needs your sudo password in your own terminal")
-        os.execvp("sudo", ["sudo", "/usr/local/bin/intent", *args])
+        os.execvp("sudo", ["sudo", "/usr/local/bin/guard", *args])
 
 
 PAUSE_FILE = "/etc/claude-code/guard-paused-until"
@@ -1636,7 +1636,7 @@ def cmd_admin(cmd, args):
 # The shared interactive layer: an exact copy of ~/.local/lib/levi/tui.py between its markers (root can't import
 # Levi's files; `watcher test` checks the copy matches). It runs in its own namespace so its names don't clash.
 TUI_SRC = r'''
-# ---- tui copy (keep identical in /usr/local/bin/intent)
+# ---- tui copy (keep identical in /usr/local/bin/guard)
 import os, shutil, subprocess, sys
 
 TTY = sys.stdout.isatty()
