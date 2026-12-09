@@ -110,7 +110,11 @@ TRANSIENT = re.compile(r"^\(null\)$|^sed[A-Za-z0-9]{6}$|^\..*\.sw[pox]$|^4913$|~
 # (12-08) audit counts the stat family as perm=r, so a `ls -l` or a mode check matched the secret watches as if the file
 # had been read (alerts #3355–3387). They read no contents: not a read. Claude's are still recorded (LOW) — more than
 # before 7.3, when they never reached the log at all.
-METADATA_SYSCALLS = {"4", "5", "6", "262", "332", "21", "269", "439"}
+# + extended-attribute READS (getxattr/lgetxattr/fgetxattr, listxattr/llistxattr/flistxattr, getxattrat/listxattrat):
+# `ls -l`/`ls -la` reads the ACL + SELinux label of every entry (alerts #4217–4221, 12-08 15:16). Labels, not contents.
+# Never the xattr WRITES (setxattr 188–190, removexattr 197–199, setxattrat 463).
+XATTR_READ_SYSCALLS = {"191", "192", "193", "194", "195", "196", "464", "465"}
+METADATA_SYSCALLS = {"4", "5", "6", "262", "332", "21", "269", "439"} | XATTR_READ_SYSCALLS
 O_PATH = 0o10000000                     # open(2)/openat(2) with O_PATH: a handle to the name, the contents can't be read
 
 
@@ -754,7 +758,7 @@ class Daemon:
         for p in paths:
             if os.path.isdir(p) or not any(rel_home(p).startswith(k) for k in SECRET_READERS): continue
             self.emit(LOW, "secret-stat", f"Claude's {name} {'was refused a look at' if denied else 'checked'} {short(p)} "
-                      f"(metadata only — stat/access/O_PATH, contents not read)", f"program: {exe}\nsyscall: {sc.get('syscall')}",
+                      f"(metadata only — stat/access/xattr/O_PATH, contents not read)", f"program: {exe}\nsyscall: {sc.get('syscall')}",
                       "claude", key=None, src="audit")
 
     def on_secret_read(self, paths, exe, comm, pid, ppid, actor, sc, denied=False):

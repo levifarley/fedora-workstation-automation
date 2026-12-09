@@ -131,6 +131,26 @@ def copy(rel, src, data, exe):
         pass
     LOG and subprocess.run(["logger", "-t", "claude-promote", f"promoted ~/{rel} by {os.environ.get('USER', '?')}"], check=False)
     print(col("32", f"  ✔ promoted ~/{rel}"))
+    PROMOTED.append(rel)
+
+
+PROMOTED = []
+
+
+def next_steps():
+    """After promoting: name every install.sh the promoted files need (a promoted-but-not-installed root script fails
+    the nightly verify until someone runs it: system-backup, 12-05 → 12-08), then the test run that confirms it."""
+    if not PROMOTED: return
+    installs = []
+    for rel in PROMOTED:
+        parts = rel.split("/")
+        if len(parts) > 2 and parts[0] == ".config":
+            inst = os.path.join(LEVI, ".config", parts[1], "install.sh")
+            if os.path.exists(inst) and inst not in installs: installs.append(inst)
+    print(col("1", "\nnext:"))
+    for i, inst in enumerate(installs, 1):
+        print(f"  {i}. {inst.replace(LEVI, '~')}")
+    print(f"  {len(installs) + 1}. watcher test      (catch anything tonight's verify would fail on, now)")
 
 
 def main(a):
@@ -185,6 +205,6 @@ def main(a):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1:]))
+        rc = main(sys.argv[1:]); next_steps(); sys.exit(rc)
     except (KeyboardInterrupt, EOFError):
         print(); sys.exit(130)

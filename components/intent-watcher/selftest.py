@@ -270,6 +270,14 @@ check("dispatch: Claude's openat on a secret → critical + lockdown", sev_max(d
 r = rec("257", str(m.CLAUDE_UID or 1500), "claude", f"{H}/.config/watcher/smtp-netrc"); r[0]["a2"] = "288000"   # O_PATH|O_CLOEXEC
 d = fresh("claude"); d.on_audit(r)
 check("dispatch: an O_PATH openat (no contents readable) → no alert, no lockdown", sev_max(d) <= m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
+# `ls -la ~/.config/watcher/` as Claude (12-08 15:16, alerts #4217–4221): lgetxattr (192) + llistxattr (195) per entry
+for sc_ in ("192", "195"):
+    d = fresh("claude"); d.proc.actor = lambda *a, **k: "claude"
+    d.on_audit(rec(sc_, str(m.CLAUDE_UID or 1500), "ls", f"{H}/.config/watcher/ntfy-topic"))
+    check(f"dispatch: Claude's ls reading a secret's xattrs (syscall {sc_}) → no alert, no lockdown",
+          sev_max(d) <= m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
+check("xattr WRITES (setxattr/removexattr/setxattrat) are never metadata-only",
+      not ({"188", "189", "190", "197", "198", "199", "463"} & m.METADATA_SYSCALLS))
 for a2 in ("0", "80000", "88000", "80241"):     # O_RDONLY, +O_CLOEXEC, +O_LARGEFILE, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC
     check(f"real open flags 0x{a2} are never metadata-only", not m.metadata_only({"syscall": "257", "a2": a2}))
 
