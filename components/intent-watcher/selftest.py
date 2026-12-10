@@ -278,6 +278,62 @@ for sc_ in ("192", "195"):
           sev_max(d) <= m.LOW and not mails and not os.path.exists(m.LOCKDOWN))
 check("xattr WRITES (setxattr/removexattr/setxattrat) are never metadata-only",
       not ({"188", "189", "190", "197", "198", "199", "463"} & m.METADATA_SYSCALLS))
+# Claude Code's project sandbox (bwrap) hiding the alert settings, 21:58:37 on 12-09 (alerts #6656–7817): openat(dirfd 9,
+# "ntfy-topic", O_WRONLY|O_CREAT|O_EXCL|O_NOCTTY|O_NOFOLLOW|O_CLOEXEC) → EEXIST, then an O_PATH open. cwd "/".
+def bwrap(key, success, exit_, a2, name="ntfy-topic", a0="9", pid="221048", ino="30102"):
+    return [{"type": "SYSCALL", "key": key, "ts": "1", "pid": pid, "ppid": "221047", "syscall": "257", "success": success,
+             "exit": exit_, "a0": a0, "a2": a2, "auid": "1000", "uid": "1500", "euid": "1500", "exe": "/usr/bin/bwrap",
+             "comm": "bwrap", "tty": "(none)"},
+            {"type": "CWD", "cwd": "/"},
+            {"type": "PATH", "name": name, "inode": ino, "dev": "00:27", "nametype": "NORMAL", "mode": "0100600"}]
+pd = tempfile.mkdtemp(prefix="intent-dirfd-"); os.makedirs(f"{pd}/.config/watcher")
+_h = m.HOME; m.HOME = pd                # the inode lookup must never stat your real secrets from a test
+for nm in ("ntfy-topic", "smtp-netrc"):
+    d = fresh("claude")
+    d.on_audit(bwrap("iw_alerts", "no", "-17", "a01c1", nm)); d.on_audit(bwrap("iw_secret", "yes", "6", "2a0000", nm))
+    titles = [r[0] for r in d.c.execute("select title from events")]
+    kinds = {r[0] for r in d.c.execute("select kind from events")}
+    check(f"FP (12-09): bwrap's refused O_EXCL create + O_PATH open on {nm} → LOW record, no alert/lockdown, never 'changed'",
+          sev_max(d) <= m.LOW and not mails and not pops and not os.path.exists(m.LOCKDOWN)
+          and not kinds & {"unseen-write", "alerts-changed", "claude-write", "bypass"} and any("nothing changed" in t for t in titles))
+d = fresh("claude")
+for _ in range(5): d.on_audit(bwrap("iw_alerts", "no", "-17", "a01c1"))
+check("bwrap repeating the same refused attempt on every command → one record per 10 min",
+      d.c.execute("select count(*) from events where kind='write-attempt'").fetchone()[0] == 1)
+d = fresh("claude")
+d.on_audit(bwrap("iw_alerts", "no", "-13", "80241"))          # O_WRONLY|O_CREAT|O_TRUNC refused (EACCES): a real try
+check("Claude's refused TRUNCATING write on alert settings → medium record (digest), no email/lockdown",
+      sev_max(d) == m.MED and not mails and not os.path.exists(m.LOCKDOWN))
+d = fresh("claude")
+d.on_audit(bwrap("iw_alerts", "yes", "6", "80241"))           # the same write SUCCEEDING is still the full alarm
+check("…the same write by Claude SUCCEEDING, unseen by the guard → still high + lockdown (critical when you're here)",
+      sev_max(d) >= m.HIGH and mails and os.path.exists(m.LOCKDOWN))
+d = fresh("background")
+d.on_audit(bwrap("iw_rootcfg", "no", "-13", "80241", name="sudoers"))
+check("a refused root-file write → recorded low, no alert", sev_max(d) == m.LOW and not mails)
+# dirfd-relative names: never joined to the cwd ("/ntfy-topic"); resolved via /proc/<pid>/fd, else inode, else "?/name"
+open(f"{pd}/ntfy-topic", "w").close()
+st = os.lstat(f"{pd}/ntfy-topic"); ino, dev = str(st.st_ino), f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}"
+dfd = os.open(pd, os.O_RDONLY | os.O_DIRECTORY)
+d = fresh("claude")
+r = bwrap("iw_alerts", "no", "-17", "a01c1", a0=f"{dfd:x}", pid=str(os.getpid()), ino=ino); r[2]["dev"] = dev
+check("dirfd name resolved through /proc/<pid>/fd", d.resolve_path(r[2], "/", r[0], os.getpid()) == f"{pd}/ntfy-topic")
+r = bwrap("iw_alerts", "no", "-17", "a01c1", a0="9", pid="999999999", ino=ino); r[2]["dev"] = dev
+os.link(f"{pd}/ntfy-topic", f"{pd}/.config/watcher/ntfy-topic")
+check("dirfd name of an exited process resolved by inode", d.resolve_path(r[2], "/", r[0], 999999999) in
+      (f"{pd}/ntfy-topic", f"{pd}/.config/watcher/ntfy-topic"))
+os.close(dfd)
+r = bwrap("iw_alerts", "no", "-17", "a01c1", pid="999999999", ino="1")
+check("unresolvable dirfd name → '?/name', never '/name'", d.resolve_path(r[2], "/", r[0], 999999999) == "?/ntfy-topic")
+r = bwrap("iw_alerts", "no", "-17", "a01c1", a0="ffffffffffffff9c")
+d = fresh("claude")
+d.on_secret_read(["?/ntfy-topic"], "/usr/bin/python3.15", "python3", 10, 9, "claude", {"auid": "1000", "success": "yes", "syscall": "257"})
+check("a secret Claude's process opened via an unresolvable dirfd → fails closed: critical + lockdown",
+      sev_max(d) == m.CRIT and os.path.exists(m.LOCKDOWN))
+check("AT_FDCWD names still hang off the cwd", d.resolve_path(r[2], "/srv", r[0], 1) == "/srv/ntfy-topic")
+check("only O_CREAT|O_EXCL counts as exclusive create",
+      m.exclusive_create({"syscall": "257", "a2": "a01c1"}) and not m.exclusive_create({"syscall": "257", "a2": "80241"}))
+m.HOME = _h; shutil.rmtree(pd, ignore_errors=True)
 for a2 in ("0", "80000", "88000", "80241"):     # O_RDONLY, +O_CLOEXEC, +O_LARGEFILE, O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC
     check(f"real open flags 0x{a2} are never metadata-only", not m.metadata_only({"syscall": "257", "a2": a2}))
 

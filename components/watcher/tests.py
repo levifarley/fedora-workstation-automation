@@ -83,14 +83,20 @@ def user_active(unit):
     return run(["systemctl", "--user", "is-active", unit]).stdout.strip() == "active"
 
 # ------------------------------------------------------------------ system
+SUITE_UNITS = {"watcher-verify.service", "systest.service"}   # the jobs that run this test suite
+
 @test("system")
 def no_failed_units():
     bad = []
     for scope in ([], [] if AS_CLAUDE else ["--user"]):   # as claude, --user would be Claude's own manager
         out = run(["systemctl", *scope, "--failed", "--plain", "--no-legend"]).stdout
         bad += [l.split()[0] for l in out.splitlines() if l.split()]
+    # ignore the units that RUN this suite: their result is this suite's result. Counting them was a loop — verify failed
+    # → systest failed on "watcher-verify failed" → verify failed on "systest failed" … (12-09; same fix as
+    # watcher-healthy, 11-29). Their failures still show in `watcher check` and the morning report.
+    bad = [u for u in bad if u not in SUITE_UNITS]
     if AS_CLAUDE:
-        try: bad += [f"{u} (user)" for u in user_units()["failed"]]
+        try: bad += [f"{u} (user)" for u in user_units()["failed"] if u not in SUITE_UNITS]
         except Skip: return ok(not bad, f"failed units: {', '.join(bad)}", "none (system units only — no user-unit snapshot)")
     return ok(not bad, f"failed units: {', '.join(bad)}", "none")
 

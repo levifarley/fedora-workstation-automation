@@ -229,6 +229,13 @@ away they're emailed. Alerts are deduplicated (once per 6 h per alert) and cappe
 at 3 emails an hour, with a "+N more" line rather than a flood. If the event is critical **and** caused by the agent,
 the watcher sets **lockdown** and the agent is read-only until I run `guard unlock`.
 
+What the kernel *refused* isn't a change. The agent's per-project sandbox (bubblewrap) hides my secrets by mounting over
+them, and to do that it tries to create each one with `O_CREAT|O_EXCL`. That fails with `EEXIST` on every command, and it
+once read as "the agent changed my alert settings" (68 false critical alerts in one evening). Refused writes are now
+recorded as attempts ("nothing changed") and never trigger alerts or lockdown. The same bug also mislabelled paths: names relative to a
+directory fd (`openat(dirfd, "ntfy-topic")`) are now resolved through `/proc/<pid>/fd`, checked by inode. A
+secret read the watcher can't place **fails closed**: it's treated as an unknown reader and gets no allow-list pass.
+
 **`guard` is the one command for the whole system** (hook + watcher). Bare `guard` opens an interactive console:
 status chips (guard active / paused / locked down, watcher health, open alerts, what the agent is running *right now*)
 and single-key screens. The same views are plain subcommands for scripts and the phone:
@@ -375,7 +382,7 @@ and make a determined bypass loud. They do **not** contain an adversary that ful
   whole design: the agent runs as an unprivileged user; the guard, its config and the log belong to root.
 - **"What if the guard breaks?"** It fails closed, so the agent loses access instead of gaining it. A self-test
   gates installation, and nightly tests check it's still in place.
-- **"How do you know it works?"** 171 table-driven guard decisions (plus 47 for the agent's separate user) and 29 watcher scenarios (each bypass found in
+- **"How do you know it works?"** 171 table-driven guard decisions (plus 47 for the agent's separate user) and 125 watcher checks (each bypass and false alarm found in
   review is a test case), a replay of ~2,700 real past agent actions through old and new versions, nightly
   integrity checks, and the audit log shows real denials in daily use.
 - **"How would you get around it?"** Indirection through files, a root-equivalent group, or anything the agent's

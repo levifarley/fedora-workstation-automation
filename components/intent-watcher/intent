@@ -126,6 +126,34 @@ def metadata_only(sc):
     flags = sc.get("a1" if n == "2" else "a2" if n == "257" else "")
     try: return bool(flags) and bool(int(flags, 16) & O_PATH)
     except ValueError: return False
+
+
+# *at() syscalls whose a0 is the directory fd a relative name is looked up from (x86_64): openat, mkdirat, mknodat,
+# fchownat, newfstatat, unlinkat, faccessat, utimensat, fchmodat, statx, openat2, faccessat2, + the xattr *at calls.
+# With a real fd (not AT_FDCWD) the name is relative to THAT directory, not the process's cwd: bwrap (Claude Code's
+# project sandbox) opens ~/.config/watcher and then works on "ntfy-topic" with cwd "/", which used to read as
+# "/ntfy-topic" (alerts #6656–7817, 12-09).  rename/link calls carry two dirfds: those fall back to the inode lookup.
+A0_DIRFD_SYSCALLS = {"257", "258", "259", "260", "262", "263", "269", "280", "268", "332", "437", "439", "463", "464", "465"}
+AT_FDCWD = 0xffffff9c                   # -100, as audit prints it (32- or 64-bit hex)
+ERRNO_NAMES = {"-1": "EPERM", "-2": "ENOENT", "-13": "EACCES", "-17": "EEXIST", "-18": "EXDEV", "-20": "ENOTDIR",
+               "-21": "EISDIR", "-30": "EROFS", "-40": "ELOOP"}
+O_CREAT, O_EXCL = 0o100, 0o200
+
+
+def dirfd_of(sc):
+    """The directory fd number a relative PATH name hangs off, or None when it's the cwd (AT_FDCWD / not an *at call)."""
+    if sc.get("syscall") not in A0_DIRFD_SYSCALLS: return None
+    try: fd = int(sc.get("a0", ""), 16)
+    except ValueError: return None
+    return None if (fd & 0xffffffff) == AT_FDCWD else fd
+
+
+def exclusive_create(sc):
+    """open/openat/creat with O_CREAT|O_EXCL: by definition it can never change a file that already exists."""
+    n = sc.get("syscall")
+    flags = sc.get("a1" if n == "2" else "a2" if n == "257" else "")
+    try: return (int(flags, 16) & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)
+    except ValueError: return False
 NOISY_READERS = {"restic", "rsync", "tar", "btrfs", "snapper", "localsearch-3", "tracker-miner-fs-3", "tracker-extract-3", "updatedb",
                  "baloo_file", "clamscan", "rpm", "dnf5", "plocate-build", "duplicity", "deja-dup", "systemd-tmpfiles", "cp"}
 
@@ -708,8 +736,7 @@ class Daemon:
         paths = []
         for r in recs:
             if r["type"] == "PATH" and r.get("name") and r.get("nametype") not in ("PARENT",):
-                n = r["name"]
-                paths.append(n if n.startswith("/") else os.path.normpath(os.path.join(cwd, n)))
+                paths.append(self.resolve_path(r, cwd, sc, pid))
         if key == "iw_exec":
             info = {"ppid": ppid, "exe": exe, "argv": argv, "tty": tty.startswith("pts"), "auid": sc.get("auid"), "euid": sc.get("euid"),
                     "uid": sc.get("uid"), "ts": sc["ts"]}
@@ -730,6 +757,8 @@ class Daemon:
             if actor == "claude": self.on_secret_stat(paths, exe, comm, sc, denied=failed)
             return
         if key == "iw_secret": self.on_secret_read(paths, exe, comm, pid, ppid, actor, sc, denied=failed)
+        elif failed and key in ("iw_persist", "iw_rootsrc", "iw_claudecfg", "iw_alerts", "iw_rootcfg"):
+            self.on_write_attempt(key, paths, exe, comm, actor, sc)       # refused by the kernel: nothing changed
         elif key in ("iw_persist", "iw_rootsrc", "iw_claudecfg", "iw_alerts"): self.on_user_write(key, paths, exe, comm, pid, actor, sc)
         elif key == "iw_rootcfg": self.on_root_write(paths, exe, comm, pid, actor, sc)
 
@@ -756,7 +785,7 @@ class Daemon:
         alert: claude-access does this by design to prove each secret exists AND is unreadable."""
         name = os.path.basename(exe) or comm
         for p in paths:
-            if os.path.isdir(p) or not any(rel_home(p).startswith(k) for k in SECRET_READERS): continue
+            if os.path.isdir(p) or not (p.startswith("?/") or any(rel_home(p).startswith(k) for k in SECRET_READERS)): continue
             self.emit(LOW, "secret-stat", f"Claude's {name} {'was refused a look at' if denied else 'checked'} {short(p)} "
                       f"(metadata only — stat/access/xattr/O_PATH, contents not read)", f"program: {exe}\nsyscall: {sc.get('syscall')}",
                       "claude", key=None, src="audit")
@@ -773,8 +802,9 @@ class Daemon:
             if os.path.isdir(p): continue          # listing a folder (keyrings, gnupg) isn't reading a key
             rel = rel_home(p)
             rule = next((k for k in SECRET_READERS if rel.startswith(k)), None)
-            if rule is None: continue
-            ok = SECRET_READERS[rule]
+            if rule is None and p.startswith("?/"): rule = "?"     # a watched secret opened via a dirfd we couldn't resolve:
+            if rule is None: continue                              # fail closed — no known-reader pass (12-09)
+            ok = SECRET_READERS.get(rule, set())
             par = self.parent_name(ppid)
             grand = ""
             ex = self.proc.execs.get(ppid)
@@ -809,6 +839,72 @@ class Daemon:
                 self.emit(HIGH, "secret-read", f"An unexpected program read {short(p)}: {name} (parent {par})",
                           f"program: {exe}\nnot a known reader of this file. If you didn't do this, something on the laptop is reading your secrets.",
                           actor, key=f"secret-read:{rel}:{name}", src="audit")
+
+    def resolve_path(self, r, cwd, sc, pid):
+        """A PATH record's absolute name. Relative names hang off the cwd — unless an *at() call gave a directory fd,
+        then off that directory: its /proc link (only trusted when the inode matches; a sandbox's view can differ),
+        else the inode of a watched file. Never a made-up absolute path: unresolved → '?/<name>'."""
+        n = r["name"]
+        if n.startswith("/"): return n
+        fd = dirfd_of(sc)
+        if fd is None: return os.path.normpath(os.path.join(cwd, n))
+        ino, dev = r.get("inode", ""), r.get("dev", "")
+        try:
+            cand = os.path.normpath(os.path.join(os.readlink(f"/proc/{pid}/fd/{fd}"), n))
+            if self.same_file(cand, ino, dev): return cand
+        except OSError:
+            pass
+        return self.path_by_inode(ino, dev) or f"?/{n}"
+
+    @staticmethod
+    def same_file(p, ino, dev):
+        try:
+            st = os.lstat(p)
+            return str(st.st_ino) == ino and f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}" == dev
+        except (OSError, ValueError):
+            return False
+
+    def path_by_inode(self, ino, dev):
+        """Look a watched file up by inode+device (the files our audit rules name: alert settings, secrets, tracked files)."""
+        if not ino or not dev: return None
+        idx, built = getattr(self, "_ino_idx", ({}, 0))
+        if (ino, dev) not in idx and time.time() - built > 60:          # rebuild on a miss, at most once a minute
+            idx = {}
+            files = set(glob.glob(f"{HOME}/.config/watcher/*"))
+            for k in SECRET_READERS:                                     # secret files, and the files in secret folders
+                files.add(f"{HOME}/{k}"); files.update(glob.glob(f"{HOME}/{k}/*"))
+            try: files |= set(self.tracked_files())
+            except Exception: pass
+            for f in files:
+                try:
+                    st = os.lstat(f)
+                    idx[(str(st.st_ino), f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}")] = f
+                except OSError:
+                    pass
+            self._ino_idx = (idx, time.time())
+        return idx.get((ino, dev))
+
+    def on_write_attempt(self, key, paths, exe, comm, actor, sc):
+        """A write the kernel REFUSED (success=no): the file did not change. Still on record — Claude's attempts on the
+        alert settings / root sources / its own config as MEDIUM (digest), the rest LOW — but never 'changed', never an
+        email, never a lockdown. O_CREAT|O_EXCL on an existing file (EEXIST) is bwrap making a mount point for a path the
+        project sandbox hides (12-09, alerts #6656–7817): LOW whoever it was."""
+        if actor == "you": return
+        name = os.path.basename(exe) or comm
+        why = ERRNO_NAMES.get(sc.get("exit", ""), f"error {sc.get('exit', '?')}")
+        benign = exclusive_create(sc) and why == "EEXIST"
+        sev = MED if (actor == "claude" and not benign and key in ("iw_rootsrc", "iw_alerts", "iw_claudecfg", "iw_rootcfg")) else LOW
+        seen = getattr(self, "_attempts_seen", {})
+        self._attempts_seen = seen = {k: t for k, t in seen.items() if time.time() - t < 600}
+        for p in paths:
+            sp = short(p)
+            k = (actor, name, p, why)
+            if k in seen: continue                                       # bwrap repeats this on every sandboxed command
+            seen[k] = time.time()
+            what = "tried to create (already exists — a sandbox mount point)" if benign else "tried to change"
+            self.emit(sev, "write-attempt", f"{'Claude' if actor == 'claude' else actor} {what} {sp} via {name} — refused ({why}), nothing changed",
+                      f"key {key}; program {exe}; syscall {sc.get('syscall')} flags {sc.get('a2') or sc.get('a1') or '?'}",
+                      actor, key=None, src="audit")
 
     def on_user_write(self, key, paths, exe, comm, pid, actor, sc):
         name = os.path.basename(exe) or comm
